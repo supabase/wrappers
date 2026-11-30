@@ -295,6 +295,7 @@
 pub mod interface;
 pub mod options;
 pub mod qual;
+pub mod runtime;
 pub mod utils;
 
 /// The prelude includes all necessary imports to make Wrappers work
