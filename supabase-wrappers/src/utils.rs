@@ -354,6 +354,18 @@ pub fn create_async_runtime() -> Result<Runtime, CreateRuntimeError> {
     Ok(Builder::new_current_thread().enable_all().build()?)
 }
 
+/// Create an async runtime which keeps Postgres interrupts working
+///
+/// Unlike the runtime returned by [`create_async_runtime`],
+/// [`crate::runtime::Runtime::block_on`] keeps servicing Postgres interrupts
+/// while waiting, so query cancel, `statement_timeout` and
+/// `pg_terminate_backend()` still work when the remote side is unresponsive.
+/// See [`crate::runtime`] for details.
+#[inline]
+pub fn create_interruptible_runtime() -> Result<crate::runtime::Runtime, CreateRuntimeError> {
+    Ok(crate::runtime::Runtime::new()?)
+}
+
 /// Get decrypted secret from Vault by secret ID or name
 ///
 /// If the value is a valid UUID, look up by `id` or `key_id`.

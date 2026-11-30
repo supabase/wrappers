@@ -260,14 +260,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn airtable_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from airtable_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn airtable_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from airtable_table");
