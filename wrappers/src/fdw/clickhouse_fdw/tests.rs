@@ -1505,42 +1505,36 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from clickhouse_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from clickhouse_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_backend_statement_timeout() {
         let server = setup_unresponsive_server();
         server.assert_statement_timeout("SELECT * from clickhouse_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_insert_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("INSERT INTO clickhouse_table (id) VALUES (1)");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_insert_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("INSERT INTO clickhouse_table (id) VALUES (1)");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_insert_backend_statement_timeout() {
         let server = setup_unresponsive_server();
         server.assert_statement_timeout("INSERT INTO clickhouse_table (id) VALUES (1)");
