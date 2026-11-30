@@ -10754,7 +10754,6 @@ dependencies = [
  "chrono",
  "chrono-tz 0.6.3",
  "clickhouse-rs",
- "crossbeam",
  "csv",
  "dirs",
  "duckdb",
