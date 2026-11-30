@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
     use serde_json::json;
@@ -500,24 +501,18 @@ mod tests {
     }
 
     /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
     fn setup_unresponsive_server() -> UnresponsiveServer {
         let server = UnresponsiveServer::start();
         let port = server.port;
 
-        Spi::connect_mut(|connection| {
-            connection
-                .update(
-                    r#"CREATE FOREIGN DATA WRAPPER iceberg_wrapper
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER iceberg_wrapper
                          HANDLER iceberg_fdw_handler VALIDATOR iceberg_fdw_validator"#,
-                    None,
-                    &[],
-                )
-                .unwrap();
+        );
 
-            connection
-                .update(
-                    &format!(
-                        r#"CREATE SERVER iceberg_server
+        server.execute(&format!(
+            r#"CREATE SERVER iceberg_server
                          FOREIGN DATA WRAPPER iceberg_wrapper
                          OPTIONS (
                            aws_access_key_id 'admin',
@@ -526,36 +521,27 @@ mod tests {
                            warehouse 'warehouse',
                            "s3.endpoint" 'http://127.0.0.1:{port}'
                          )"#
-                    ),
-                    None,
-                    &[],
-                )
-                .unwrap();
+        ));
 
-            connection
-                .update(
-                    r#"
+        server.execute(
+            r#"
                   CREATE FOREIGN TABLE iceberg_table (id bigint)
                   SERVER iceberg_server
                   OPTIONS ("table" 'docs_example.bids')
              "#,
-                    None,
-                    &[],
-                )
-                .unwrap();
-        });
+        );
 
         server
     }
 
-    #[pg_test]
+    #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
     fn iceberg_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from iceberg_table");
     }
 
-    #[pg_test(error = "terminating connection due to administrator command")]
+    #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
     fn iceberg_backend_terminable() {
         let server = setup_unresponsive_server();

@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
     use mysql_async::{Error as MySqlError, Pool, prelude::*};
     use pgrx::prelude::*;
@@ -854,58 +855,43 @@ mod tests {
     }
 
     /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
     fn setup_unresponsive_server() -> UnresponsiveServer {
         let server = UnresponsiveServer::start();
         let port = server.port;
 
-        Spi::connect_mut(|connection| {
-            connection
-                .update(
-                    r#"CREATE FOREIGN DATA WRAPPER mysql_wrapper
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER mysql_wrapper
                          HANDLER mysql_fdw_handler VALIDATOR mysql_fdw_validator"#,
-                    None,
-                    &[],
-                )
-                .unwrap();
+        );
 
-            connection
-                .update(
-                    &format!(
-                        r#"CREATE SERVER mysql_server
+        server.execute(&format!(
+            r#"CREATE SERVER mysql_server
                          FOREIGN DATA WRAPPER mysql_wrapper
                          OPTIONS (
                            conn_string 'mysql://root:password@127.0.0.1:{port}/testdb'
                          )"#
-                    ),
-                    None,
-                    &[],
-                )
-                .unwrap();
+        ));
 
-            connection
-                .update(
-                    r#"
+        server.execute(
+            r#"
                   CREATE FOREIGN TABLE mysql_table (id bigint)
                   SERVER mysql_server
                   OPTIONS (table 'users')
              "#,
-                    None,
-                    &[],
-                )
-                .unwrap();
-        });
+        );
 
         server
     }
 
-    #[pg_test]
+    #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
     fn mysql_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from mysql_table");
     }
 
-    #[pg_test(error = "terminating connection due to administrator command")]
+    #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
     fn mysql_backend_terminable() {
         let server = setup_unresponsive_server();

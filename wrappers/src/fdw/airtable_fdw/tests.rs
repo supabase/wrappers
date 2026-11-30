@@ -3,6 +3,7 @@
 mod tests {
     use pgrx::prelude::*;
 
+    #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
 
     #[pg_test]
@@ -225,38 +226,27 @@ mod tests {
     }
 
     /// Start an unrespnsive server and create a foreign table.
+    #[cfg(test)]
     fn setup_unresponsive_server() -> UnresponsiveServer {
         let server = UnresponsiveServer::start();
         let port = server.port;
 
-        Spi::connect_mut(|connection| {
-            connection
-                .update(
-                    r#"CREATE FOREIGN DATA WRAPPER airtable_wrapper
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER airtable_wrapper
                          HANDLER airtable_fdw_handler VALIDATOR airtable_fdw_validator"#,
-                    None,
-                    &[],
-                )
-                .unwrap();
+        );
 
-            connection
-                .update(
-                    &format!(
-                        r#"CREATE SERVER airtable_server
+        server.execute(&format!(
+            r#"CREATE SERVER airtable_server
                          FOREIGN DATA WRAPPER airtable_wrapper
                          OPTIONS (
                             api_url 'http://127.0.0.1:{port}',
                             api_key 'apiKey'
                          )"#
-                    ),
-                    None,
-                    &[],
-                )
-                .unwrap();
+        ));
 
-            connection
-                .update(
-                    r#"
+        server.execute(
+            r#"
                   CREATE FOREIGN TABLE airtable_table (id text)
                   SERVER airtable_server
                   OPTIONS (
@@ -264,23 +254,19 @@ mod tests {
                     table_id 'table-foo'
                   )
              "#,
-                    None,
-                    &[],
-                )
-                .unwrap();
-        });
+        );
 
         server
     }
 
-    #[pg_test]
+    #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
     fn airtable_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from airtable_table");
     }
 
-    #[pg_test(error = "terminating connection due to administrator command")]
+    #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
     fn airtable_backend_terminable() {
         let server = setup_unresponsive_server();
