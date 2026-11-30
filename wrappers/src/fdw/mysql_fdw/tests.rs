@@ -996,7 +996,7 @@ mod tests {
             r#"
                   CREATE FOREIGN TABLE mysql_table (id bigint)
                   SERVER mysql_server
-                  OPTIONS (table 'users')
+                  OPTIONS (table 'users', rowid_column 'id')
              "#,
         );
 
@@ -1015,5 +1015,19 @@ mod tests {
     fn mysql_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from mysql_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn mysql_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO mysql_table (id) VALUES (1)");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn mysql_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO mysql_table (id) VALUES (1)");
     }
 }

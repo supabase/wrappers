@@ -527,7 +527,7 @@ mod tests {
             r#"
                   CREATE FOREIGN TABLE iceberg_table (id bigint)
                   SERVER iceberg_server
-                  OPTIONS ("table" 'docs_example.bids')
+                  OPTIONS ("table" 'docs_example.bids', rowid_column 'id')
              "#,
         );
 
@@ -546,5 +546,19 @@ mod tests {
     fn iceberg_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from iceberg_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn iceberg_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO iceberg_table (id) VALUES (1)");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn iceberg_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO iceberg_table (id) VALUES (1)");
     }
 }

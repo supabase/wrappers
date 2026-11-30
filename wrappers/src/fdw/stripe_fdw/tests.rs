@@ -623,4 +623,18 @@ mod tests {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from stripe_table");
     }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn stripe_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO stripe_table (id) VALUES ('x')");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn stripe_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO stripe_table (id) VALUES ('x')");
+    }
 }
