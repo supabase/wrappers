@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
 
@@ -255,24 +256,18 @@ mod tests {
     }
 
     /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
     fn setup_unresponsive_server() -> UnresponsiveServer {
         let server = UnresponsiveServer::start();
         let port = server.port;
 
-        Spi::connect_mut(|connection| {
-            connection
-                .update(
-                    r#"CREATE FOREIGN DATA WRAPPER s3_wrapper
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER s3_wrapper
                          HANDLER s3_fdw_handler VALIDATOR s3_fdw_validator"#,
-                    None,
-                    &[],
-                )
-                .unwrap();
+        );
 
-            connection
-                .update(
-                    &format!(
-                        r#"CREATE SERVER s3_server
+        server.execute(&format!(
+            r#"CREATE SERVER s3_server
                          FOREIGN DATA WRAPPER s3_wrapper
                          OPTIONS (
                            aws_access_key_id 'admin',
@@ -281,15 +276,10 @@ mod tests {
                            endpoint_url 'http://127.0.0.1:{port}',
                            path_style_url 'true'
                          )"#
-                    ),
-                    None,
-                    &[],
-                )
-                .unwrap();
+        ));
 
-            connection
-                .update(
-                    r#"
+        server.execute(
+            r#"
                   CREATE FOREIGN TABLE s3_table (name text)
                   SERVER s3_server
                   OPTIONS (
@@ -299,23 +289,19 @@ mod tests {
                     delimiter ','
                   )
              "#,
-                    None,
-                    &[],
-                )
-                .unwrap();
-        });
+        );
 
         server
     }
 
-    #[pg_test]
+    #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
     fn s3_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from s3_table");
     }
 
-    #[pg_test(error = "terminating connection due to administrator command")]
+    #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
     fn s3_backend_terminable() {
         let server = setup_unresponsive_server();

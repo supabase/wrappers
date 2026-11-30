@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
 
@@ -1032,23 +1033,17 @@ mod tests {
     }
 
     /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
     fn setup_unresponsive_server() -> UnresponsiveServer {
         let server = UnresponsiveServer::start();
         let port = server.port;
 
-        Spi::connect_mut(|connection| {
-            connection
-                .update(
-                    r#"CREATE FOREIGN DATA WRAPPER wasm_wrapper
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER wasm_wrapper
                          HANDLER wasm_fdw_handler VALIDATOR wasm_fdw_validator"#,
-                    None,
-                    &[],
-                )
-                .unwrap();
+        );
 
-            connection
-                .update(
-                    &format!(
+        server.execute(&format!(
                         r#"CREATE SERVER clerk_server
                          FOREIGN DATA WRAPPER wasm_wrapper
                          OPTIONS (
@@ -1058,38 +1053,29 @@ mod tests {
                            api_url 'http://127.0.0.1:{port}/clerk',
                            api_key 'ccc'
                          )"#
-                    ),
-                    None,
-                    &[],
-                )
-                .unwrap();
+                    ));
 
-            connection
-                .update(
-                    r#"
+        server.execute(
+            r#"
                   CREATE FOREIGN TABLE clerk_table (id text)
                   SERVER clerk_server
                   OPTIONS (
                     object 'users'
                   )
              "#,
-                    None,
-                    &[],
-                )
-                .unwrap();
-        });
+        );
 
         server
     }
 
-    #[pg_test]
+    #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
     fn wasm_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from clerk_table");
     }
 
-    #[pg_test(error = "terminating connection due to administrator command")]
+    #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
     fn wasm_backend_terminable() {
         let server = setup_unresponsive_server();
