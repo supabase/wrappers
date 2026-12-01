@@ -138,7 +138,7 @@ impl CellFormatter for MssqlCellFormatter {
     error_type = "MssqlFdwError"
 )]
 pub(crate) struct MssqlFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     config: Config,
     table: String,
     tgt_cols: Vec<Column>,
@@ -315,7 +315,7 @@ impl MssqlFdw {
 
 impl ForeignDataWrapper<MssqlFdwError> for MssqlFdw {
     fn new(server: ForeignServer) -> MssqlFdwResult<Self> {
-        let rt = create_async_runtime()?;
+        let rt = create_interruptible_runtime()?;
         let conn_str = match server.options.get("conn_string") {
             Some(conn_str) => conn_str.to_owned(),
             None => {
