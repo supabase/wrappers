@@ -97,7 +97,7 @@ fn json_value_to_cell(tgt_col: &Column, v: &JsonValue) -> LogflareFdwResult<Cell
     error_type = "LogflareFdwError"
 )]
 pub(crate) struct LogflareFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     base_url: Url,
     client: Option<ClientWithMiddleware>,
     scan_result: Vec<Row>,
@@ -230,7 +230,7 @@ impl ForeignDataWrapper<LogflareFdwError> for LogflareFdw {
         stats::inc_stats(Self::FDW_NAME, stats::Metric::CreateTimes, 1);
 
         Ok(LogflareFdw {
-            rt: create_async_runtime()?,
+            rt: create_interruptible_runtime()?,
             base_url: Url::parse(&base_url)?,
             client,
             scan_result: Vec::default(),
