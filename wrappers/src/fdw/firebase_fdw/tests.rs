@@ -182,14 +182,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn firebase_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from firebase_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn firebase_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from firebase_table");
