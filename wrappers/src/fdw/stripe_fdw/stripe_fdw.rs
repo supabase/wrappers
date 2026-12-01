@@ -674,7 +674,7 @@ fn inc_stats_request_cnt(stats_metadata: &mut JsonB) -> StripeFdwResult<()> {
     error_type = "StripeFdwError"
 )]
 pub(crate) struct StripeFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     base_url: Url,
     client: Option<ClientWithMiddleware>,
     scan_result: Option<Vec<Row>>,
@@ -777,7 +777,7 @@ impl ForeignDataWrapper<StripeFdwError> for StripeFdw {
         stats::inc_stats(Self::FDW_NAME, stats::Metric::CreateTimes, 1);
 
         Ok(StripeFdw {
-            rt: create_async_runtime()?,
+            rt: create_interruptible_runtime()?,
             base_url: Url::parse(&base_url)?,
             client,
             scan_result: None,
