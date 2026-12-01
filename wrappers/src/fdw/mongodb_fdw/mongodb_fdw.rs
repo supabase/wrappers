@@ -329,7 +329,7 @@ struct ScanState {
     error_type = "MongodbFdwError"
 )]
 pub(crate) struct MongodbFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     client: Option<Client>,
     tgt_cols: Vec<Column>,
     rowid_col: String,
@@ -376,7 +376,7 @@ impl MongodbFdw {
 
 impl ForeignDataWrapper<MongodbFdwError> for MongodbFdw {
     fn new(server: ForeignServer) -> MongodbFdwResult<Self> {
-        let rt = create_async_runtime()?;
+        let rt = create_interruptible_runtime()?;
         let conn_str = match server.options.get("conn_string") {
             Some(s) => s.to_owned(),
             None => {
