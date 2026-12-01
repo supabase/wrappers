@@ -323,6 +323,8 @@ num-traits = { version = "0.2.17", optional = true }
 # for redis_fdw
 redis = { version = "0.27.5", features = [
     "streams",
+    "tokio-comp",
+    "tokio-rustls-comp",
     "tls-rustls",
     "tls-rustls-insecure",
 ], optional = true }

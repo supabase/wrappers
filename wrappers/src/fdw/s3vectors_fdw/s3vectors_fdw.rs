@@ -25,7 +25,7 @@ use super::{S3VectorsFdwError, S3VectorsFdwResult};
     error_type = "S3VectorsFdwError"
 )]
 pub(crate) struct S3VectorsFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     client: Client,
     bucket_name: Option<String>,
     index_name: Option<String>,
@@ -221,7 +221,7 @@ impl S3VectorsFdw {
 
 impl ForeignDataWrapper<S3VectorsFdwError> for S3VectorsFdw {
     fn new(server: ForeignServer) -> S3VectorsFdwResult<Self> {
-        let rt = create_async_runtime()?;
+        let rt = create_interruptible_runtime()?;
 
         let batch_size = require_option_or("batch_size", &server.options, "300")
             .parse::<usize>()
