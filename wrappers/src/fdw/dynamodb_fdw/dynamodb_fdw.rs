@@ -28,7 +28,7 @@ type Expressions = (
     error_type = "DynamoDbFdwError"
 )]
 pub(crate) struct DynamoDbFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     client: Client,
 
     // populated from table options in begin_scan / begin_modify
@@ -53,8 +53,10 @@ pub(crate) struct DynamoDbFdw {
 impl DynamoDbFdw {
     const FDW_NAME: &'static str = "DynamoDbFdw";
 
-    fn build_client(server: &ForeignServer) -> DynamoDbFdwResult<(Runtime, Client)> {
-        let rt = create_async_runtime()?;
+    fn build_client(
+        server: &ForeignServer,
+    ) -> DynamoDbFdwResult<(supabase_wrappers::runtime::Runtime, Client)> {
+        let rt = create_interruptible_runtime()?;
 
         // get AWS credentials from server options
         let creds = {
