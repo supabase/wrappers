@@ -258,7 +258,21 @@ mod tests {
     /// Start an unresponsive server and create a foreign table.
     #[cfg(test)]
     fn setup_unresponsive_server() -> UnresponsiveServer {
-        let server = UnresponsiveServer::start();
+        setup_server(UnresponsiveServer::start())
+    }
+
+    /// Start a server which answers the initial `GetObject` with headers
+    /// only and stalls every following request (Parquet footer/range reads),
+    /// so cancellation is exercised inside the Parquet reader futures.
+    #[cfg(test)]
+    fn setup_staged_parquet_server() -> UnresponsiveServer {
+        setup_server(UnresponsiveServer::start_staged(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nContent-Type: application/octet-stream\r\n\r\n",
+        ))
+    }
+
+    #[cfg(test)]
+    fn setup_server(server: UnresponsiveServer) -> UnresponsiveServer {
         let port = server.port;
 
         server.execute(

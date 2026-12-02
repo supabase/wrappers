@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
-use std::env;
 
 use aws_config::BehaviorVersion;
 use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::config::{Credentials, Region};
 use aws_sdk_dynamodb::types::AttributeValue;
 use pgrx::pg_sys;
 use std::collections::HashMap as AttrMap;
@@ -82,20 +82,21 @@ impl DynamoDbFdw {
 
         let region = require_option_or("region", &server.options, "us-east-1").to_string();
 
-        unsafe {
-            env::set_var("AWS_ACCESS_KEY_ID", &creds.0);
-            env::set_var("AWS_SECRET_ACCESS_KEY", &creds.1);
-            env::set_var("AWS_REGION", &region);
+        // pass credentials directly instead of mutating process env
+        let mut config_loader = aws_config::defaults(BehaviorVersion::latest())
+            .credentials_provider(Credentials::new(
+                creds.0.clone(),
+                creds.1.clone(),
+                None,
+                None,
+                "supabase-wrappers",
+            ))
+            .region(Region::new(region));
+        if let Some(url) = server.options.get("endpoint_url") {
+            config_loader = config_loader.endpoint_url(url.clone());
         }
 
-        let endpoint_url = server.options.get("endpoint_url").cloned();
-        if let Some(ref url) = endpoint_url {
-            unsafe {
-                env::set_var("AWS_ENDPOINT_URL", url);
-            }
-        }
-
-        let config = rt.block_on(aws_config::defaults(BehaviorVersion::latest()).load());
+        let config = rt.block_on(config_loader.load());
         let client = Client::new(&config);
 
         Ok((rt, client))

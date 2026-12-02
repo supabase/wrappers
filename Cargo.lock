@@ -10778,6 +10778,7 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-catalog-s3tables",
  "jwt-simple",
+ "libc",
  "mongodb",
  "mysql_async",
  "num-traits 0.2.19",

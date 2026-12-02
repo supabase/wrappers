@@ -1,6 +1,7 @@
-use std::env;
-
-use aws_sdk_cognitoidentityprovider::{Client, config::BehaviorVersion};
+use aws_sdk_cognitoidentityprovider::{
+    Client,
+    config::{BehaviorVersion, Credentials, Region},
+};
 
 use crate::stats;
 use pgrx::pg_sys;
@@ -48,12 +49,18 @@ impl ForeignDataWrapper<CognitoFdwError> for CognitoFdw {
 
         let rt = create_interruptible_runtime()?;
         let client = rt.block_on(async {
-            unsafe {
-                env::set_var("AWS_ACCESS_KEY_ID", aws_access_key_id);
-                env::set_var("AWS_SECRET_ACCESS_KEY", aws_secret_access_key);
-                env::set_var("AWS_REGION", aws_region);
-            }
-            let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
+            // pass credentials directly instead of mutating process env
+            let config = aws_config::defaults(BehaviorVersion::latest())
+                .credentials_provider(Credentials::new(
+                    aws_access_key_id,
+                    aws_secret_access_key,
+                    None,
+                    None,
+                    "supabase-wrappers",
+                ))
+                .region(Region::new(aws_region))
+                .load()
+                .await;
 
             let mut builder = config.to_builder();
             if let Some(endpoint_url) = server.options.get("endpoint_url")

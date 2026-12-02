@@ -304,9 +304,9 @@ pub mod prelude {
     pub use crate::instance::ForeignServer;
     pub use crate::interface::*;
     pub use crate::options::*;
+    pub use crate::runtime::Runtime;
     pub use crate::utils::*;
     pub use crate::wrappers_fdw;
-    pub use tokio::runtime::Runtime;
 }
 
 use pgrx::AllocatedByPostgres;
