@@ -53,7 +53,7 @@ fn load_component_from_file(
 }
 
 fn download_component(
-    rt: &Runtime,
+    rt: &supabase_wrappers::runtime::Runtime,
     engine: &Engine,
     url: &str,
     name: &str,
@@ -75,7 +75,7 @@ fn download_component(
 }
 
 fn download_from_warg(
-    rt: &Runtime,
+    rt: &supabase_wrappers::runtime::Runtime,
     engine: &Engine,
     url: &str,
     name: &str,
@@ -110,7 +110,7 @@ fn download_from_warg(
 }
 
 fn download_from_url(
-    rt: &Runtime,
+    rt: &supabase_wrappers::runtime::Runtime,
     engine: &Engine,
     url: &str,
     name: &str,
@@ -169,7 +169,7 @@ fn get_cache_path(url: &str, name: &str, version: &str) -> WasmFdwResult<PathBuf
 }
 
 fn download_and_verify(
-    rt: &Runtime,
+    rt: &supabase_wrappers::runtime::Runtime,
     url: reqwest::Url,
     expected_checksum: &str,
 ) -> WasmFdwResult<Bytes> {
@@ -439,7 +439,7 @@ impl ForeignDataWrapper<WasmFdwError> for WasmFdw {
             .get("fdw_package_checksum")
             .map(|t| t.as_str());
 
-        let rt = create_async_runtime()?;
+        let rt = create_interruptible_runtime()?;
 
         let mut config = Config::new();
         config.wasm_component_model(true);

@@ -8,7 +8,7 @@ mod tests {
         datum::{Date, Timestamp, TimestampWithTimeZone},
         pg_test,
     };
-    use supabase_wrappers::prelude::create_async_runtime;
+    use supabase_wrappers::prelude::create_interruptible_runtime;
 
     #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
@@ -18,7 +18,7 @@ mod tests {
         Spi::connect_mut(|c| {
             let clickhouse_pool = ch::Pool::new("tcp://default:default@localhost:9000/default");
 
-            let rt = create_async_runtime().expect("failed to create runtime");
+            let rt = create_interruptible_runtime().expect("failed to create runtime");
             let mut handle = rt
                 .block_on(async { clickhouse_pool.get_handle().await })
                 .expect("handle");
@@ -677,7 +677,7 @@ mod tests {
         Spi::connect_mut(|c| {
             let clickhouse_pool = ch::Pool::new("tcp://default:default@localhost:9000/default");
 
-            let rt = create_async_runtime().expect("failed to create runtime");
+            let rt = create_interruptible_runtime().expect("failed to create runtime");
             let mut handle = rt
                 .block_on(async { clickhouse_pool.get_handle().await })
                 .expect("handle");
@@ -834,7 +834,7 @@ mod tests {
         Spi::connect_mut(|c| {
             let clickhouse_pool = ch::Pool::new("tcp://default:default@localhost:9000/default");
 
-            let rt = create_async_runtime().expect("failed to create runtime");
+            let rt = create_interruptible_runtime().expect("failed to create runtime");
             let mut handle = rt
                 .block_on(async { clickhouse_pool.get_handle().await })
                 .expect("handle");
@@ -927,7 +927,7 @@ mod tests {
     fn clickhouse_aggregate_pushdown_test() {
         Spi::connect_mut(|c| {
             let clickhouse_pool = ch::Pool::new("tcp://default:default@localhost:9000/default");
-            let rt = create_async_runtime().expect("failed to create runtime");
+            let rt = create_interruptible_runtime().expect("failed to create runtime");
             let mut handle = rt
                 .block_on(async { clickhouse_pool.get_handle().await })
                 .expect("handle");
@@ -1268,7 +1268,7 @@ mod tests {
     fn clickhouse_aggregate_subquery_test() {
         Spi::connect_mut(|c| {
             let clickhouse_pool = ch::Pool::new("tcp://default:default@localhost:9000/default");
-            let rt = create_async_runtime().expect("failed to create runtime");
+            let rt = create_interruptible_runtime().expect("failed to create runtime");
             let mut handle = rt
                 .block_on(async { clickhouse_pool.get_handle().await })
                 .expect("handle");
@@ -1480,28 +1480,24 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from clickhouse_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from clickhouse_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_insert_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("INSERT INTO clickhouse_table (id) VALUES (1)");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_insert_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("INSERT INTO clickhouse_table (id) VALUES (1)");

@@ -224,7 +224,7 @@ impl CellFormatter for MysqlCellFormatter {
     error_type = "MysqlFdwError"
 )]
 pub(crate) struct MysqlFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     pool: Option<Pool>,
     table: String,
     rowid_col: String,
@@ -398,7 +398,7 @@ impl MysqlFdw {
 
 impl ForeignDataWrapper<MysqlFdwError> for MysqlFdw {
     fn new(server: ForeignServer) -> MysqlFdwResult<Self> {
-        let rt = create_async_runtime()?;
+        let rt = create_interruptible_runtime()?;
         let conn_str = match server.options.get("conn_string") {
             Some(conn_str) => conn_str.to_owned(),
             None => {

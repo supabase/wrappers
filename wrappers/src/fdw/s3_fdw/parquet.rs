@@ -11,11 +11,11 @@ use pgrx::datum::datetime_support::to_timestamp;
 use pgrx::pg_sys;
 use pgrx::prelude::Date;
 use std::cmp::min;
+use std::future::Future;
 use std::io::{Cursor, Error as IoError, Result as IoResult, SeekFrom};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
-use tokio::runtime::Handle;
 
 use supabase_wrappers::prelude::*;
 
@@ -27,13 +27,76 @@ fn to_io_error(err: impl std::error::Error) -> IoError {
     IoError::other(err.to_string())
 }
 
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+// object size and a chunk of its bytes
+type ObjectChunk = IoResult<(u64, Vec<u8>)>;
+
+// get the size of an S3 object
+async fn fetch_object_size(client: s3::Client, bucket: String, object: String) -> IoResult<u64> {
+    let output = client
+        .get_object_attributes()
+        .bucket(&bucket)
+        .key(&object)
+        .object_attributes(s3::types::ObjectAttributes::ObjectSize)
+        .send()
+        .await
+        .map_err(to_io_error)?;
+    output
+        .object_size()
+        .map(|size| size as u64)
+        .ok_or_else(|| IoError::other("object has no size attribute"))
+}
+
+// get a byte range of an S3 object
+async fn fetch_range(
+    client: s3::Client,
+    bucket: String,
+    object: String,
+    start: u64,
+    len: u64,
+) -> IoResult<Vec<u8>> {
+    let range = format!(
+        "bytes={}-{}",
+        start,
+        start.saturating_add(len).saturating_sub(1)
+    );
+    let output = client
+        .get_object()
+        .bucket(&bucket)
+        .key(&object)
+        .range(range)
+        .send()
+        .await
+        .map_err(to_io_error)?;
+    let data = output.body.collect().await.map_err(to_io_error)?;
+    Ok(data.into_bytes().to_vec())
+}
+
 // async reader for a single S3 parquet file
+//
+// All the requests are made by futures which are driven by the caller, so
+// waiting for the remote side never blocks inside `poll_read()` and the
+// caller can stop waiting at any time.
 pub(super) struct S3ParquetReader {
     client: s3::Client,
     bucket: String,
     object: String,
     object_size: Option<u64>,
+
+    // position of the next byte handed out to the reader
     pos: u64,
+
+    // fetched bytes which are not handed out yet, they start at `pos`
+    chunk: Vec<u8>,
+    chunk_off: usize,
+
+    // request in flight to get more bytes, resolves to object size and bytes
+    fetch: Option<BoxFuture<ObjectChunk>>,
+
+    // seek from the end of object waiting for object size to be known
+    seek_from_end: Option<i64>,
+    size_fetch: Option<BoxFuture<IoResult<u64>>>,
 }
 
 impl S3ParquetReader {
@@ -44,32 +107,19 @@ impl S3ParquetReader {
             object: object.to_owned(),
             object_size: None,
             pos: 0,
+            chunk: Vec::new(),
+            chunk_off: 0,
+            fetch: None,
+            seek_from_end: None,
+            size_fetch: None,
         }
     }
 
-    fn get_object_size(&mut self) -> IoResult<u64> {
-        if let Some(object_size) = self.object_size {
-            return Ok(object_size);
-        }
-
-        // wait on current thread to get object metadata
-        futures::executor::block_on(
-            self.client
-                .get_object_attributes()
-                .bucket(&self.bucket)
-                .key(&self.object)
-                .object_attributes(s3::types::ObjectAttributes::ObjectSize)
-                .send(),
-        )
-        .map_err(to_io_error)
-        .and_then(|output| {
-            let object_size = output
-                .object_size()
-                .ok_or::<IoError>(IoError::other("object has no size attribute"))?
-                as u64;
-            self.object_size = Some(object_size);
-            Ok(object_size)
-        })
+    // forget everything fetched, used when the position changes
+    fn discard_fetched(&mut self) {
+        self.chunk.clear();
+        self.chunk_off = 0;
+        self.fetch = None;
     }
 }
 
@@ -79,61 +129,77 @@ impl AsyncRead for S3ParquetReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<IoResult<()>> {
-        // ensure object size is already available
-        let object_size = match self.get_object_size() {
-            Ok(size) => size,
-            Err(err) => {
-                return Poll::Ready(Err(err));
-            }
-        };
+        let this = &mut *self;
 
-        // calculate request range
-        let object_remaining = object_size.saturating_sub(self.pos);
-        let remaining = min(buf.remaining() as u64, object_remaining);
-        let upper_bound = self.pos.saturating_add(remaining).saturating_sub(1);
-        let range = format!("bytes={}-{}", self.pos, upper_bound);
-
-        // wait on current thread to get object contents
-        match futures::executor::block_on(
-            self.client
-                .get_object()
-                .bucket(&self.bucket)
-                .key(&self.object)
-                .range(range)
-                .send(),
-        ) {
-            Ok(output) => {
-                let pre_filled = buf.filled().len();
-                let mut rdr = output.body.into_async_read();
-                match AsyncRead::poll_read(Pin::new(&mut rdr), cx, buf) {
-                    Poll::Ready(result) => match result {
-                        Ok(_) => {
-                            // calculate consumed length of bytes and add it to current position
-                            let consumed = buf.filled().len().saturating_sub(pre_filled);
-                            self.pos = self.pos.saturating_add(consumed as u64);
-                            Poll::Ready(Ok(()))
+        // fetch more bytes if there is nothing left from previous request
+        if this.chunk_off >= this.chunk.len() {
+            if this.fetch.is_none() {
+                let (client, bucket, object) = (
+                    this.client.clone(),
+                    this.bucket.clone(),
+                    this.object.clone(),
+                );
+                let (known_size, start, want) =
+                    (this.object_size, this.pos, buf.remaining() as u64);
+                this.fetch = Some(Box::pin(async move {
+                    let size = match known_size {
+                        Some(size) => size,
+                        None => {
+                            fetch_object_size(client.clone(), bucket.clone(), object.clone())
+                                .await?
                         }
-                        Err(err) => Poll::Ready(Err(err)),
-                    },
-                    Poll::Pending => Poll::Pending,
-                }
+                    };
+                    let len = min(want, size.saturating_sub(start));
+                    if len == 0 {
+                        return Ok((size, Vec::new()));
+                    }
+                    let data = fetch_range(client, bucket, object, start, len).await?;
+                    Ok((size, data))
+                }));
             }
-            Err(err) => Poll::Ready(Err(to_io_error(err))),
+
+            let Some(fetch) = this.fetch.as_mut() else {
+                return Poll::Ready(Err(IoError::other("no request in flight")));
+            };
+            let (size, data) = match fetch.as_mut().poll(cx) {
+                Poll::Ready(Ok(result)) => result,
+                Poll::Ready(Err(err)) => {
+                    this.fetch = None;
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending => return Poll::Pending,
+            };
+            this.fetch = None;
+            this.object_size = Some(size);
+            this.chunk = data;
+            this.chunk_off = 0;
         }
+
+        // hand out fetched bytes, nothing to hand out means end of file
+        let len = min(buf.remaining(), this.chunk.len() - this.chunk_off);
+        buf.put_slice(&this.chunk[this.chunk_off..this.chunk_off + len]);
+        this.chunk_off += len;
+        this.pos = this.pos.saturating_add(len as u64);
+        Poll::Ready(Ok(()))
     }
 }
 
 impl AsyncSeek for S3ParquetReader {
     fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> IoResult<()> {
-        let object_size = self.get_object_size()?;
+        self.discard_fetched();
+        self.seek_from_end = None;
         match position {
             SeekFrom::Start(pos) => {
                 self.pos = pos;
             }
-            SeekFrom::End(pos) => {
-                self.pos = (object_size as i64 + pos) as u64;
-            }
+            SeekFrom::End(pos) => match self.object_size {
+                Some(object_size) => self.pos = (object_size as i64 + pos) as u64,
+                // object size is fetched in `poll_complete()`
+                None => self.seek_from_end = Some(pos),
+            },
             SeekFrom::Current(pos) => {
+                // the position moves from where the reader is, which is
+                // `pos` as bytes not handed out were discarded above
                 self.pos = (self.pos as i64 + pos) as u64;
             }
         }
@@ -141,8 +207,31 @@ impl AsyncSeek for S3ParquetReader {
         Ok(())
     }
 
-    fn poll_complete(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<u64>> {
-        Poll::Ready(Ok(self.pos))
+    fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<u64>> {
+        let this = &mut *self;
+        if let Some(offset) = this.seek_from_end {
+            if this.size_fetch.is_none() {
+                this.size_fetch = Some(Box::pin(fetch_object_size(
+                    this.client.clone(),
+                    this.bucket.clone(),
+                    this.object.clone(),
+                )));
+            }
+            let Some(size_fetch) = this.size_fetch.as_mut() else {
+                return Poll::Ready(Err(IoError::other("no request in flight")));
+            };
+            let size = match size_fetch.as_mut().poll(cx) {
+                Poll::Ready(result) => {
+                    this.size_fetch = None;
+                    result?
+                }
+                Poll::Pending => return Poll::Pending,
+            };
+            this.object_size = Some(size);
+            this.pos = (size as i64 + offset) as u64;
+            this.seek_from_end = None;
+        }
+        Poll::Ready(Ok(this.pos))
     }
 }
 
@@ -170,9 +259,6 @@ impl S3Parquet {
     }
 
     // open async record batch stream
-    //
-    // This is done by spawning a thread to create builder and then get read stream
-    // Note: this function should be called on a tokio runtime executor thread
     pub(super) async fn open_async_stream(
         &mut self,
         client: &s3::Client,
@@ -180,47 +266,29 @@ impl S3Parquet {
         object: &str,
         tgt_cols: &[Column],
     ) -> S3FdwResult<()> {
-        let handle = Handle::current();
-        let rdr = S3ParquetReader::new(client, bucket, object);
+        let rdr: Box<dyn AsyncFileReader> = Box::new(S3ParquetReader::new(client, bucket, object));
+        let builder = ParquetRecordBatchStreamBuilder::new(rdr).await?;
 
-        let task = handle
-            .spawn_blocking(move || {
-                // we need to create another thread and wait on it to create builder
-                let handle = Handle::current();
-                let task = handle.spawn_blocking(move || {
-                    let boxed_rdr: Box<dyn AsyncFileReader> = Box::new(rdr);
-                    Handle::current().block_on(ParquetRecordBatchStreamBuilder::new(boxed_rdr))
-                });
-                handle.block_on(task)
-            })
-            .await;
+        // get parquet file metadata
+        let file_metadata = builder.metadata().file_metadata();
+        let schema = file_metadata.schema_descr();
+        let cols = schema.columns();
 
-        let stream = task
-            .expect("create parquet batch stream builder failed")
-            .expect("create parquet batch stream builder failed")
-            .and_then(|builder| {
-                // get parquet file metadata
-                let file_metadata = builder.metadata().file_metadata();
-                let schema = file_metadata.schema_descr();
-                let cols = schema.columns();
-
-                // find target column indexes in parquest columns
-                let project_indexes = tgt_cols
-                    .iter()
-                    .map(|tgt_col| {
-                        cols.iter()
-                            .position(|col| col.name() == tgt_col.name)
-                            .unwrap_or_else(|| {
-                                panic!("column '{}' not found in parquet file", tgt_col.name)
-                            })
+        // find target column indexes in parquest columns
+        let project_indexes = tgt_cols
+            .iter()
+            .map(|tgt_col| {
+                cols.iter()
+                    .position(|col| col.name() == tgt_col.name)
+                    .unwrap_or_else(|| {
+                        panic!("column '{}' not found in parquet file", tgt_col.name)
                     })
-                    .collect::<Vec<usize>>();
-
-                // set up projections for the builder
-                let mask = ProjectionMask::roots(schema, project_indexes);
-                builder.with_projection(mask).build()
             })
-            .map_err(|err| parquet::errors::ParquetError::General(err.to_string()))?;
+            .collect::<Vec<usize>>();
+
+        // set up projections for the builder
+        let mask = ProjectionMask::roots(schema, project_indexes);
+        let stream = builder.with_projection(mask).build()?;
 
         self.stream = Some(stream);
         self.batch = None;
