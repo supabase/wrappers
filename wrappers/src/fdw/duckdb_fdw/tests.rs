@@ -251,7 +251,7 @@ mod tests {
                   CREATE FOREIGN TABLE duckdb_table (id bigint)
                   SERVER duckdb_server
                   OPTIONS (
-                    table 's3://warehouse/test_data.csv'
+                    table '''s3://warehouse/test_data.csv'''
                   )
              "#,
         );
