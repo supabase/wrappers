@@ -741,7 +741,11 @@ impl FdwScanPrivate {
 
 impl<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> FdwState<E, W> {
     /// Deserialize [`FdwState`] from a [`FdwScanPrivate`] struct.
-    unsafe fn from_scan_private(private: FdwScanPrivate, tmp_ctx: MemoryContext) -> Self {
+    unsafe fn from_scan_private(
+        private: FdwScanPrivate,
+        tmp_ctx: MemoryContext,
+        node: *mut pg_sys::ForeignScanState,
+    ) -> Self {
         unsafe {
             let foreigntableid = private.foreigntableid;
             let instance = instance::create_fdw_instance_from_table_id(foreigntableid);
@@ -759,21 +763,24 @@ impl<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> FdwState<E, W> {
 
             let mut quals = private.quals;
 
-            // Reallocate the `pg_sys::ParamKind::PARAM_EXEC` node in the `tmp_ctx`
-            // memory context.
-            PgMemoryContexts::For(tmp_ctx).switch_to(|_| {
+            // Allocate the Param and ExprState in the query context for cleanup even on abort
+            let parent = ptr::addr_of_mut!((*node).ss.ps);
+            let estate = (*parent).state;
+            PgMemoryContexts::For((*estate).es_query_cxt).switch_to(|_| {
                 for qual in &mut quals {
                     if let Some(param) = &mut qual.param
                         && param.kind == pg_sys::ParamKind::PARAM_EXEC
                     {
-                        let mut node = PgBox::<pg_sys::Param>::alloc_node(pg_sys::NodeTag::T_Param);
-                        node.paramkind = param.kind;
-                        node.paramid = param.id as _;
-                        node.paramtype = param.type_oid;
-                        node.paramtypmod = -1;
-                        node.paramcollid = pg_sys::InvalidOid;
-                        node.location = -1;
-                        param.expr_eval.expr = node.into_pg() as _;
+                        let mut expr = PgBox::<pg_sys::Param>::alloc_node(pg_sys::NodeTag::T_Param);
+                        expr.paramkind = param.kind;
+                        expr.paramid = param.id as _;
+                        expr.paramtype = param.type_oid;
+                        expr.paramtypmod = -1;
+                        expr.paramcollid = pg_sys::InvalidOid;
+                        expr.location = -1;
+                        param.expr_eval.expr = expr.into_pg() as _;
+                        param.expr_eval.expr_state =
+                            pg_sys::ExecInitExpr(param.expr_eval.expr, parent);
                     }
                 }
             });
@@ -1124,11 +1131,7 @@ unsafe fn assign_parameter_value<E: Into<ErrorReport>, W: ForeignDataWrapper<E>>
                         }
                     }
                     ParamKind::PARAM_EXEC => {
-                        // evaluate parameter value
-                        param.expr_eval.expr_state = pg_sys::ExecInitExpr(
-                            param.expr_eval.expr,
-                            node as *mut pg_sys::PlanState,
-                        );
+                        // Read the current value from the executor's parameter slot.
                         let mut isnull = false;
                         if let Some(datum) = polyfill::exec_eval_expr(
                             param.expr_eval.expr_state,
@@ -1209,7 +1212,7 @@ pub(super) extern "C-unwind" fn begin_foreign_scan<
         let foreigntableid = private.foreigntableid;
         let ctx_name = format!("Wrappers_scan_{}", foreigntableid.to_u32());
         let tmp_ctx = memctx::create_wrappers_memctx(&ctx_name);
-        let mut state = FdwState::<E, W>::from_scan_private(private, tmp_ctx);
+        let mut state = FdwState::<E, W>::from_scan_private(private, tmp_ctx, node);
 
         // assign parameter values to qual
         assign_parameter_value(node, &mut state);

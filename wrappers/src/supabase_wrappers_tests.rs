@@ -276,6 +276,7 @@ mod tests {
     struct CacheTestFdw {
         iter_done: bool,
         tgt_cols: Vec<Column>,
+        observed_param: Option<i64>,
     }
 
     enum CacheTestFdwError {}
@@ -292,6 +293,7 @@ mod tests {
             Ok(Self {
                 iter_done: false,
                 tgt_cols: Vec::new(),
+                observed_param: None,
             })
         }
 
@@ -311,7 +313,7 @@ mod tests {
 
         fn begin_scan(
             &mut self,
-            _quals: &[Qual],
+            quals: &[Qual],
             columns: &[Column],
             _sorts: &[Sort],
             _limit: &Option<Limit>,
@@ -319,6 +321,13 @@ mod tests {
         ) -> Result<(), CacheTestFdwError> {
             self.iter_done = false;
             self.tgt_cols = columns.to_vec();
+            self.observed_param = quals.iter().find_map(|qual| {
+                let param = qual.param.as_ref()?;
+                match *param.eval_value.lock().unwrap() {
+                    Some(Value::Cell(Cell::I64(value))) => Some(value),
+                    _ => None,
+                }
+            });
             Ok(())
         }
 
@@ -330,9 +339,16 @@ mod tests {
             for col in &self.tgt_cols {
                 if col.name == "id" {
                     row.push("id", Some(Cell::I64(1)));
+                } else if col.name == "observed_param" {
+                    row.push("observed_param", self.observed_param.map(Cell::I64));
                 }
             }
             Ok(Some(()))
+        }
+
+        fn re_scan(&mut self) -> Result<(), CacheTestFdwError> {
+            self.iter_done = false;
+            Ok(())
         }
 
         fn end_scan(&mut self) -> Result<(), CacheTestFdwError> {
@@ -394,6 +410,63 @@ mod tests {
                 3,
                 "expected new() to run exactly once per execution, never during planning"
             );
+        });
+    }
+
+    #[pg_test]
+    fn executor_parameter_refreshes_on_rescan() {
+        Spi::connect_mut(|c| {
+            c.update(
+                r#"create foreign data wrapper param_test_wrapper
+                       handler cache_test_fdw_handler validator cache_test_fdw_validator;
+                   create server param_test_server foreign data wrapper param_test_wrapper;
+                   create foreign table param_test_table (id bigint, observed_param bigint)
+                       server param_test_server;
+                   set local plan_cache_mode = force_generic_plan;"#,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            // The scalar subqueries with OFFSET 0 produce InitPlans. Both
+            // foreign scans rescan for each input row with their own parameter.
+            c.update(
+                r#"prepare param_test_q(bigint, bigint) as
+                   select (select observed_param from param_test_table
+                           where id < (select input.bound offset 0)) as observed,
+                          (select observed_param from param_test_table
+                           where id < (select $2 + input.ord offset 0)) as independent
+                   from (values (1, $1), (2, $1), (3, null), (4, $1), (5, $2)) input(ord, bound)
+                   order by input.ord"#,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            for (first, last) in [(3, 7), (5, 2)] {
+                let rows: Vec<_> = c
+                    .select(&format!("execute param_test_q({first}, {last})"), None, &[])
+                    .unwrap()
+                    .map(|row| {
+                        (
+                            row.get_by_name::<i64, _>("observed").unwrap(),
+                            row.get_by_name::<i64, _>("independent").unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    rows,
+                    [
+                        (Some(first), Some(last + 1)),
+                        (Some(first), Some(last + 2)),
+                        (None, Some(last + 3)),
+                        (Some(first), Some(last + 4)),
+                        (Some(last), Some(last + 5)),
+                    ]
+                );
+            }
+
+            c.update("deallocate param_test_q", None, &[]).unwrap();
         });
     }
 
