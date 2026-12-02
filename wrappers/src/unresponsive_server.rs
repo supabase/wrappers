@@ -3,9 +3,6 @@
 // which don't enable any of those FDWs.
 #![allow(dead_code)]
 
-// The server and the client sessions live in the test process and talk
-// to the pgrx test instance through `pgrx_tests`, a dev-dependency, so
-// they are only built for unit tests.
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use server::UnresponsiveServer;
@@ -23,19 +20,13 @@ mod server {
         time::Duration,
     };
 
-    use postgres::{Client, error::SqlState};
+    use tokio_postgres::error::SqlState;
 
     /// A TCP server which listens on an available port but doesn't
     /// respond to anything. It doesn't read or write anything on the
     /// established connection. This is used during tests to simulate
     /// stuck remote servers, useful to test blocking I/O calls made
     /// by wrappers' FDWs and whether they can be cancelled or not.
-    ///
-    /// Everything here runs in the test process and drives the
-    /// Postgres instance under test as an ordinary client: one session
-    /// runs the query which gets stuck and another one interrupts it.
-    /// Each server gets its own database, dropped along with it, so
-    /// tests don't interfere with each other.
     pub(crate) struct UnresponsiveServer {
         /// Port on which the server is listening
         pub(crate) port: u16,
@@ -74,9 +65,7 @@ mod server {
             });
 
             let dbname = format!("unresponsive_server_{}_{port}", std::process::id());
-            admin_client()
-                .batch_execute(&format!("CREATE DATABASE {dbname}"))
-                .unwrap();
+            run_sql("postgres", &format!("CREATE DATABASE {dbname}")).unwrap();
 
             let server = UnresponsiveServer {
                 port,
@@ -89,7 +78,7 @@ mod server {
 
         /// Runs the statements in the test's database.
         pub(crate) fn execute(&self, sql: &str) {
-            self.client().batch_execute(sql).unwrap();
+            run_sql(&self.dbname, sql).unwrap();
         }
 
         /// Runs the query and then cancels it by calling `pg_cancel_backend`
@@ -124,30 +113,55 @@ mod server {
             &self,
             query: &str,
             interrupt: Interrupt,
-        ) -> Result<(), postgres::Error> {
-            let mut client = self.client();
-            let pid: i32 = client
-                .query_one("SELECT pg_backend_pid()", &[])
-                .unwrap()
-                .get(0);
-
+        ) -> Result<(), tokio_postgres::Error> {
             // Run the query to interrupt in its own thread, as it blocks
-            let (result_sender, query_result) = mpsc::channel();
+            let (pid_sender, pid_receiver) = mpsc::channel();
+            let (result_sender, result_receiver) = mpsc::channel();
             let query = query.to_string();
+            let (port, user) = connection_params();
+            let dbname = self.dbname.clone();
             thread::spawn(move || {
-                let _ = result_sender.send(client.batch_execute(&query));
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let (client, connection) = tokio_postgres::Config::new()
+                        .host("127.0.0.1")
+                        .port(port)
+                        .user(&user)
+                        .dbname(&dbname)
+                        .connect(tokio_postgres::NoTls)
+                        .await
+                        .unwrap();
+                    tokio::spawn(connection);
+
+                    let pid: i32 = client
+                        .query_one("SELECT pg_backend_pid()", &[])
+                        .await
+                        .unwrap()
+                        .get(0);
+                    pid_sender.send(pid).unwrap();
+
+                    let _ = result_sender.send(client.batch_execute(&query).await);
+                });
             });
+            let pid = pid_receiver
+                .recv()
+                .expect("failed to connect to the test database");
 
             // Make sure the query is stuck before trying to interrupt it
             while !self.client_connected.load(Ordering::Acquire) {
-                if let Ok(result) = query_result.try_recv() {
+                if let Ok(result) = result_receiver.try_recv() {
                     panic!("query finished before connecting to the server: {result:?}");
                 }
                 thread::sleep(Duration::from_millis(100));
             }
 
             // Actually send the interrupt command
-            let sent: bool = admin_client()
+            let sent: bool = pgrx_tests::client()
+                .unwrap()
+                .0
                 .query_one(&format!("SELECT {}($1)", interrupt.sql_function()), &[&pid])
                 .unwrap()
                 .get(0);
@@ -155,33 +169,12 @@ mod server {
 
             // Wait for the interrupt to succeed for 10 seconds and sigkill
             // the backend after that to avoid hanging the test indefinitely
-            query_result
+            result_receiver
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap_or_else(|_| {
                     unsafe { libc::kill(pid, libc::SIGKILL) };
-                    query_result.recv().unwrap()
+                    result_receiver.recv().unwrap()
                 })
-        }
-
-        /// Connects to the test's database.
-        fn client(&self) -> Client {
-            let mut admin = admin_client();
-            let port: String = admin
-                .query_one("SELECT current_setting('port')", &[])
-                .unwrap()
-                .get(0);
-            let user: String = admin
-                .query_one("SELECT current_user::text", &[])
-                .unwrap()
-                .get(0);
-
-            postgres::Config::new()
-                .host("127.0.0.1")
-                .port(port.parse().unwrap())
-                .user(&user)
-                .dbname(&self.dbname)
-                .connect(postgres::NoTls)
-                .unwrap()
         }
     }
 
@@ -217,13 +210,43 @@ mod server {
         }
     }
 
-    /// Connects to the default database of the pgrx test instance.
-    fn admin_client() -> Client {
-        pgrx_tests::client().unwrap().0
+    /// Return the port and current user of the test Postgres instance
+    fn connection_params() -> (u16, String) {
+        let mut admin = pgrx_tests::client().unwrap().0;
+        let port: String = admin
+            .query_one("SELECT current_setting('port')", &[])
+            .unwrap()
+            .get(0);
+        let user: String = admin
+            .query_one("SELECT current_user::text", &[])
+            .unwrap()
+            .get(0);
+        (port.parse().unwrap(), user)
     }
 
-    /// Starts the pgrx test instance if it isn't running yet. pgrx-tests
-    /// only starts it when running a `#[pg_test]`, so this runs an empty one.
+    /// Synchronously run `sql` in `dbname` on the test Postgres instance
+    fn run_sql(dbname: &str, sql: &str) -> Result<(), tokio_postgres::Error> {
+        let (port, user) = connection_params();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (client, connection) = tokio_postgres::Config::new()
+                    .host("127.0.0.1")
+                    .port(port)
+                    .user(&user)
+                    .dbname(dbname)
+                    .connect(tokio_postgres::NoTls)
+                    .await?;
+                tokio::spawn(connection);
+                client.batch_execute(sql).await
+            })
+    }
+
+    /// Since pgrx doesn't expose an API to just start a Postgres instance
+    /// without running a test, we create an empty pg_test and run that to
+    /// get a Postgres instance as a side effect of running that test.
     fn start_test_postgres() {
         pgrx_tests::run_test(
             "unresponsive_server_start",
