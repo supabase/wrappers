@@ -5,10 +5,10 @@ mod tests {
     use crate::unresponsive_server::UnresponsiveServer;
     use mysql_async::{Error as MySqlError, Pool, prelude::*};
     use pgrx::prelude::*;
-    use supabase_wrappers::prelude::create_async_runtime;
+    use supabase_wrappers::prelude::create_interruptible_runtime;
 
     fn setup_mysql_test_data() {
-        let rt = create_async_runtime().expect("failed to create runtime");
+        let rt = create_interruptible_runtime().expect("failed to create runtime");
 
         let conn_str = "mysql://root:password@localhost:3306/testdb";
         let pool = Pool::new(conn_str);
@@ -56,7 +56,7 @@ mod tests {
     }
 
     fn setup_mysql_agg_test_data() {
-        let rt = create_async_runtime().expect("failed to create runtime");
+        let rt = create_interruptible_runtime().expect("failed to create runtime");
         let pool = Pool::new("mysql://root:password@localhost:3306/testdb");
         let mut conn = rt
             .block_on(async {
@@ -750,7 +750,7 @@ mod tests {
     // Conn is dropped, so end_scan must drop the stream first or the backend
     // hangs forever (uncancellable, since it blocks inside rt.block_on).
     fn setup_mysql_partial_scan_test_data() {
-        let rt = create_async_runtime().expect("failed to create runtime");
+        let rt = create_interruptible_runtime().expect("failed to create runtime");
         let pool = Pool::new("mysql://root:password@localhost:3306/testdb");
         let mut conn = rt
             .block_on(async {
