@@ -4,6 +4,9 @@ mod tests {
     use pgrx::pg_test;
     use pgrx::prelude::*;
 
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
+
     #[pg_test]
     fn bigquery_smoketest() {
         Spi::connect_mut(|c| {
@@ -520,5 +523,69 @@ mod tests {
                 "SELECT id + 1 AS g, COUNT(*) FROM agg_test GROUP BY id + 1"
             );
         });
+    }
+
+    /// Start an unrespnsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER bigquery_wrapper
+                         HANDLER big_query_fdw_handler VALIDATOR big_query_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER bigquery_server
+                         FOREIGN DATA WRAPPER bigquery_wrapper
+                         OPTIONS (
+                            project_id 'test_project',
+                            dataset_id 'test_dataset',
+                            api_endpoint 'http://localhost:{port}',
+                            mock_auth 'true'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE bigquery_table (id bigint)
+                  SERVER bigquery_server
+                  OPTIONS (
+                    table 'test_table',
+                    rowid_column 'id'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn bigquery_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from bigquery_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn bigquery_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from bigquery_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn bigquery_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO bigquery_table (id) VALUES (1)");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn bigquery_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO bigquery_table (id) VALUES (1)");
     }
 }
