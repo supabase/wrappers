@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem;
+use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
 
 use pgrx::pg_sys::panic::ErrorReport;
@@ -1267,7 +1268,20 @@ pub(super) extern "C-unwind" fn iterate_foreign_scan<
 
         state.row.clear();
 
-        let result = state.iter_scan();
+        // A query cancel / termination raises an error from inside `iter_scan`
+        // and unwinds past this function, and Postgres never calls
+        // `end_foreign_scan` on abort. Drop the state here so the FDW instance
+        // (connections, buffers, background tasks) is cleaned up, then rethrow.
+        let state_addr = state.as_ptr() as usize;
+        let node_addr = node as usize;
+        let result = PgTryBuilder::new(AssertUnwindSafe(|| state.iter_scan()))
+            .catch_others(|e| {
+                drop_fdw_state(state_addr as *mut FdwState<E, W>);
+                (*(node_addr as *mut pg_sys::ForeignScanState)).fdw_state =
+                    ptr::null::<FdwState<E, W>>() as _;
+                e.rethrow()
+            })
+            .execute();
         if result.is_err() {
             drop_fdw_state(state.as_ptr());
             (*node).fdw_state = ptr::null::<FdwState<E, W>>() as _;

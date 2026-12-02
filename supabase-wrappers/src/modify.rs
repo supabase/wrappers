@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::os::raw::c_int;
+use std::panic::AssertUnwindSafe;
 use std::ptr;
 
 use crate::prelude::*;
@@ -539,10 +540,24 @@ pub(super) extern "C-unwind" fn exec_foreign_insert<
             (*rinfo).ri_FdwState as *mut FdwModifyState<E, W>,
         );
 
-        let result = PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
-            let row = utils::tuple_table_slot_to_row(slot);
-            state.insert(&row)
-        });
+        let state_addr = state.as_ptr() as usize;
+        let rinfo_addr = rinfo as usize;
+        // On cancel / termination an error unwinds out of the FDW call and
+        // Postgres never calls `end_foreign_modify`, so drop the state here
+        // and rethrow.
+        let result = PgTryBuilder::new(AssertUnwindSafe(|| {
+            PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
+                let row = utils::tuple_table_slot_to_row(slot);
+                state.insert(&row)
+            })
+        }))
+        .catch_others(|e| {
+            drop_fdw_modify_state(state_addr as *mut FdwModifyState<E, W>);
+            (*(rinfo_addr as *mut pg_sys::ResultRelInfo)).ri_FdwState =
+                ptr::null::<FdwModifyState<E, W>>() as _;
+            e.rethrow()
+        })
+        .execute();
         if result.is_err() {
             drop_fdw_modify_state(state.as_ptr());
             (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;
@@ -580,14 +595,28 @@ pub(super) extern "C-unwind" fn exec_foreign_delete<
             (*rinfo).ri_FdwState as *mut FdwModifyState<E, W>,
         );
 
-        let result = PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
-            let cell = get_rowid_cell(&state, plan_slot);
-            if let Some(rowid) = cell {
-                state.delete(&rowid)
-            } else {
-                Ok(())
-            }
-        });
+        let state_addr = state.as_ptr() as usize;
+        let rinfo_addr = rinfo as usize;
+        // On cancel / termination an error unwinds out of the FDW call and
+        // Postgres never calls `end_foreign_modify`, so drop the state here
+        // and rethrow.
+        let result = PgTryBuilder::new(AssertUnwindSafe(|| {
+            PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
+                let cell = get_rowid_cell(&state, plan_slot);
+                if let Some(rowid) = cell {
+                    state.delete(&rowid)
+                } else {
+                    Ok(())
+                }
+            })
+        }))
+        .catch_others(|e| {
+            drop_fdw_modify_state(state_addr as *mut FdwModifyState<E, W>);
+            (*(rinfo_addr as *mut pg_sys::ResultRelInfo)).ri_FdwState =
+                ptr::null::<FdwModifyState<E, W>>() as _;
+            e.rethrow()
+        })
+        .execute();
         if result.is_err() {
             drop_fdw_modify_state(state.as_ptr());
             (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;
@@ -614,36 +643,50 @@ pub(super) extern "C-unwind" fn exec_foreign_update<
             (*rinfo).ri_FdwState as *mut FdwModifyState<E, W>,
         );
 
-        let result = PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
-            let rowid_cell = get_rowid_cell(&state, plan_slot);
-            if let Some(rowid) = rowid_cell {
-                let mut new_row = utils::tuple_table_slot_to_row(plan_slot);
+        let state_addr = state.as_ptr() as usize;
+        let rinfo_addr = rinfo as usize;
+        // On cancel / termination an error unwinds out of the FDW call and
+        // Postgres never calls `end_foreign_modify`, so drop the state here
+        // and rethrow.
+        let result = PgTryBuilder::new(AssertUnwindSafe(|| {
+            PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
+                let rowid_cell = get_rowid_cell(&state, plan_slot);
+                if let Some(rowid) = rowid_cell {
+                    let mut new_row = utils::tuple_table_slot_to_row(plan_slot);
 
-                // remove junk attributes, including rowid attribute, from the new row
-                // so we only keep the updated new attributes
-                let tup_desc = PgTupleDesc::from_pg_copy((*slot).tts_tupleDescriptor);
-                new_row.retain(|(col, _)| {
-                    let is_ft_col = tup_desc.iter().filter(|a| !a.attisdropped).any(|a| {
-                        let attr_name = pgrx::name_data_to_str(&a.attname);
-                        attr_name == col.as_str()
+                    // remove junk attributes, including rowid attribute, from the new row
+                    // so we only keep the updated new attributes
+                    let tup_desc = PgTupleDesc::from_pg_copy((*slot).tts_tupleDescriptor);
+                    new_row.retain(|(col, _)| {
+                        let is_ft_col = tup_desc.iter().filter(|a| !a.attisdropped).any(|a| {
+                            let attr_name = pgrx::name_data_to_str(&a.attname);
+                            attr_name == col.as_str()
+                        });
+
+                        #[cfg(not(feature = "pg13"))]
+                        {
+                            is_ft_col && state.rowid_name != col.as_str()
+                        }
+
+                        #[cfg(feature = "pg13")]
+                        {
+                            is_ft_col && state.update_cols.iter().any(|c| c == col.as_str())
+                        }
                     });
 
-                    #[cfg(not(feature = "pg13"))]
-                    {
-                        is_ft_col && state.rowid_name != col.as_str()
-                    }
-
-                    #[cfg(feature = "pg13")]
-                    {
-                        is_ft_col && state.update_cols.iter().any(|c| c == col.as_str())
-                    }
-                });
-
-                state.update(&rowid, &new_row)
-            } else {
-                Ok(())
-            }
-        });
+                    state.update(&rowid, &new_row)
+                } else {
+                    Ok(())
+                }
+            })
+        }))
+        .catch_others(|e| {
+            drop_fdw_modify_state(state_addr as *mut FdwModifyState<E, W>);
+            (*(rinfo_addr as *mut pg_sys::ResultRelInfo)).ri_FdwState =
+                ptr::null::<FdwModifyState<E, W>>() as _;
+            e.rethrow()
+        })
+        .execute();
         if result.is_err() {
             drop_fdw_modify_state(state.as_ptr());
             (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;

@@ -48,6 +48,19 @@ mod server {
         /// Starts the server listening on an available port on the
         /// loopback and creates a database for the test.
         pub(crate) fn start() -> Self {
+            Self::start_inner(None)
+        }
+
+        /// Like [`Self::start`], but the first connection receives
+        /// `first_response` after its request headers are read; every
+        /// later connection stalls. Used to get past an initial request
+        /// (e.g. S3 `GetObject`) and stall on the following ones.
+        /// `client_connected` is only set by the stalled connections.
+        pub(crate) fn start_staged(first_response: &'static [u8]) -> Self {
+            Self::start_inner(Some(first_response))
+        }
+
+        fn start_inner(first_response: Option<&'static [u8]>) -> Self {
             start_test_postgres();
 
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -62,11 +75,18 @@ mod server {
 
             let acceptor = thread::spawn(move || {
                 let mut streams = Vec::new();
+                let mut first_pending = first_response;
 
                 // Streams are dropped (closed) when the loop exits
                 while !stop_clone.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((mut stream, _)) => {
+                            if let Some(resp) = first_pending.take() {
+                                answer_first_request(&mut stream, resp);
+                                streams.push(stream);
+                                continue;
+                            }
+
                             // Keep the streams around to avoid dropping the connections
                             streams.push(stream);
 
@@ -103,18 +123,25 @@ mod server {
         /// Runs the query and then cancels it by calling `pg_cancel_backend`
         /// to test that it can be cancelled.
         pub(crate) fn assert_cancellable(&self, query: &str) {
-            let query_result = self.run_and_interrupt(query, Interrupt::Cancel);
+            let (query_result, session_reuse) = self.run_and_interrupt(query, Interrupt::Cancel);
 
             assert!(
                 matches!(&query_result, Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED)),
                 "query should have been cancelled by pg_cancel_backend, got {query_result:?}"
+            );
+
+            // The session must stay usable after the cancel, i.e. the aborted
+            // scan/modify state was cleaned up without breaking the backend.
+            assert!(
+                matches!(session_reuse, Some(Ok(1))),
+                "session should be reusable after cancel, got {session_reuse:?}"
             );
         }
 
         /// Runs the query and then terminates the backend by calling
         /// `pg_terminate_backend` to test that it can be terminated.
         pub(crate) fn assert_terminable(&self, query: &str) {
-            let query_result = self.run_and_interrupt(query, Interrupt::Terminate);
+            let (query_result, _) = self.run_and_interrupt(query, Interrupt::Terminate);
 
             assert!(
                 matches!(&query_result, Err(e) if e.code() == Some(&SqlState::ADMIN_SHUTDOWN)),
@@ -133,7 +160,10 @@ mod server {
             &self,
             query: &str,
             interrupt: Interrupt,
-        ) -> Result<(), tokio_postgres::Error> {
+        ) -> (
+            Result<(), tokio_postgres::Error>,
+            Option<Result<i32, tokio_postgres::Error>>,
+        ) {
             // Run the query to interrupt in its own thread, as it blocks
             let (pid_sender, pid_receiver) = mpsc::channel();
             let (result_sender, result_receiver) = mpsc::channel();
@@ -163,7 +193,10 @@ mod server {
                         .get(0);
                     pid_sender.send(pid).unwrap();
 
-                    let _ = result_sender.send(client.batch_execute(&query).await);
+                    let result = client.batch_execute(&query).await;
+                    // Reuse the same session to check it survived the interrupt
+                    let reuse = client.query_one("SELECT 1", &[]).await.map(|r| r.get(0));
+                    let _ = result_sender.send((result, reuse));
                 });
             });
             let pid = pid_receiver
@@ -203,7 +236,7 @@ mod server {
             // close the mock connections so the backend's blocking I/O fails
             // and the test doesn't hang, without crashing the shared instance.
             match result_receiver.recv_timeout(Duration::from_secs(10)) {
-                Ok(result) => result,
+                Ok((result, reuse)) => (result, Some(reuse)),
                 Err(_) => {
                     self.stop.store(true, Ordering::Release);
                     let _ = result_receiver.recv_timeout(Duration::from_secs(10));
@@ -229,6 +262,24 @@ mod server {
                 ));
             }
         }
+    }
+
+    /// Reads one request's headers from the stream and writes `response`.
+    /// The stream is then kept open and never written to again.
+    fn answer_first_request(stream: &mut std::net::TcpStream, response: &[u8]) {
+        use std::io::{Read, Write};
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let _ = stream.write_all(response);
+        let _ = stream.flush();
     }
 
     /// How a backend is interrupted
