@@ -16,8 +16,8 @@ mod server {
             atomic::{AtomicBool, Ordering},
             mpsc,
         },
-        thread,
-        time::Duration,
+        thread::{self, JoinHandle},
+        time::{Duration, Instant},
     };
 
     use tokio_postgres::error::SqlState;
@@ -36,6 +36,12 @@ mod server {
 
         /// Database in which the test runs
         dbname: String,
+
+        /// Tells the accept loop to stop and close all its connections
+        stop: Arc<AtomicBool>,
+
+        /// Handle of the accept loop thread, joined on drop
+        acceptor: Option<JoinHandle<()>>,
     }
 
     impl UnresponsiveServer {
@@ -50,17 +56,28 @@ mod server {
             let client_connected = Arc::new(AtomicBool::new(false));
             let client_connected_clone = client_connected.clone();
 
-            thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_clone = stop.clone();
+
+            let acceptor = thread::spawn(move || {
                 let mut streams = Vec::new();
 
-                for stream in listener.incoming() {
-                    let stream = stream.unwrap();
+                // Streams are dropped (closed) when the loop exits
+                while !stop_clone.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            // Keep the streams around to avoid dropping the connections
+                            streams.push(stream);
 
-                    // Keep the streams around to avoid dropping the connections
-                    streams.push(stream);
-
-                    // Signal that the client has connected
-                    client_connected_clone.store(true, Ordering::Release);
+                            // Signal that the client has connected
+                            client_connected_clone.store(true, Ordering::Release);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
                 }
             });
 
@@ -71,6 +88,8 @@ mod server {
                 port,
                 client_connected,
                 dbname,
+                stop,
+                acceptor: Some(acceptor),
             };
             server.execute("CREATE EXTENSION wrappers CASCADE");
             server
@@ -105,8 +124,9 @@ mod server {
 
         /// Runs the query in one session and interrupts it from another one.
         /// Interrupt can be either `pg_cancel_backend` or `pg_terminate_backend`.
-        /// If the backend doesn't interrupt the query within 10 seconds it
-        /// is sigkilled to avoid hanging the test indefinitely.
+        /// If the backend doesn't interrupt the query within 10 seconds, the
+        /// mock connections are closed to unblock it (instead of crashing the
+        /// shared Postgres instance with a sigkill) and the test fails.
         ///
         /// Returns the query result.
         fn run_and_interrupt(
@@ -151,9 +171,21 @@ mod server {
                 .expect("failed to connect to the test database");
 
             // Make sure the query is stuck before trying to interrupt it
+            let deadline = Instant::now() + Duration::from_secs(10);
             while !self.client_connected.load(Ordering::Acquire) {
-                if let Ok(result) = result_receiver.try_recv() {
-                    panic!("query finished before connecting to the server: {result:?}");
+                match result_receiver.try_recv() {
+                    Ok(result) => {
+                        panic!("query finished before connecting to the server: {result:?}")
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        panic!("query thread exited before connecting to the server")
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                if Instant::now() >= deadline {
+                    // Unblock the query if it is stuck somewhere else
+                    self.stop.store(true, Ordering::Release);
+                    panic!("query didn't connect to the server within 10 seconds");
                 }
                 thread::sleep(Duration::from_millis(100));
             }
@@ -167,19 +199,27 @@ mod server {
                 .get(0);
             assert!(sent, "{}({pid}) returned false", interrupt.sql_function());
 
-            // Wait for the interrupt to succeed for 10 seconds and sigkill
-            // the backend after that to avoid hanging the test indefinitely
-            result_receiver
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap_or_else(|_| {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                    result_receiver.recv().unwrap()
-                })
+            // Wait for the interrupt to succeed for 10 seconds. After that,
+            // close the mock connections so the backend's blocking I/O fails
+            // and the test doesn't hang, without crashing the shared instance.
+            match result_receiver.recv_timeout(Duration::from_secs(10)) {
+                Ok(result) => result,
+                Err(_) => {
+                    self.stop.store(true, Ordering::Release);
+                    let _ = result_receiver.recv_timeout(Duration::from_secs(10));
+                    panic!("backend {pid} was not interrupted within 10 seconds");
+                }
+            }
         }
     }
 
     impl Drop for UnresponsiveServer {
         fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(acceptor) = self.acceptor.take() {
+                let _ = acceptor.join();
+            }
+
             // Don't panic here: this also runs while unwinding from a failed
             // assertion, when Postgres may be recovering from a sigkilled backend
             if let Ok((mut admin, _)) = pgrx_tests::client() {
