@@ -6,13 +6,13 @@ mod tests {
     use bson::{Document, doc};
     use mongodb::Client;
     use pgrx::prelude::*;
-    use supabase_wrappers::prelude::create_async_runtime;
+    use supabase_wrappers::prelude::create_interruptible_runtime;
 
     const MONGO_URI: &str = "mongodb://localhost:27017";
 
     /// Set up a named users-style collection, dropping it first for idempotency.
     /// Each test passes a unique collection name to avoid parallel-run collisions.
-    fn setup_mongo_users(rt: &tokio::runtime::Runtime, coll_name: &str) {
+    fn setup_mongo_users(rt: &supabase_wrappers::runtime::Runtime, coll_name: &str) {
         rt.block_on(async {
             let client = Client::with_uri_str(MONGO_URI).await.unwrap();
             let db = client.database("testdb");
@@ -67,7 +67,7 @@ mod tests {
 
     #[pg_test]
     fn mongodb_smoketest() {
-        let rt = create_async_runtime().unwrap();
+        let rt = create_interruptible_runtime().unwrap();
         setup_mongo_users(&rt, "users_smoketest");
 
         Spi::connect_mut(|c| {
@@ -102,7 +102,7 @@ mod tests {
 
     #[pg_test]
     fn mongodb_pushdown() {
-        let rt = create_async_runtime().unwrap();
+        let rt = create_interruptible_runtime().unwrap();
         setup_mongo_users(&rt, "users_pushdown");
 
         Spi::connect_mut(|c| {
@@ -197,7 +197,7 @@ mod tests {
 
     #[pg_test]
     fn mongodb_insert() {
-        let rt = create_async_runtime().unwrap();
+        let rt = create_interruptible_runtime().unwrap();
         setup_mongo_users(&rt, "users_insert");
 
         Spi::connect_mut(|c| {
@@ -222,7 +222,7 @@ mod tests {
 
     #[pg_test]
     fn mongodb_update() {
-        let rt = create_async_runtime().unwrap();
+        let rt = create_interruptible_runtime().unwrap();
         setup_mongo_users(&rt, "users_update");
 
         Spi::connect_mut(|c| {
@@ -253,7 +253,7 @@ mod tests {
 
     #[pg_test]
     fn mongodb_delete() {
-        let rt = create_async_runtime().unwrap();
+        let rt = create_interruptible_runtime().unwrap();
         setup_mongo_users(&rt, "users_delete");
 
         Spi::connect_mut(|c| {
@@ -273,7 +273,7 @@ mod tests {
 
     #[pg_test]
     fn mongodb_doc_column() {
-        let rt = create_async_runtime().unwrap();
+        let rt = create_interruptible_runtime().unwrap();
         setup_mongo_users(&rt, "users_doc_column");
 
         Spi::connect_mut(|c| {
@@ -312,7 +312,7 @@ mod tests {
         use bson::spec::BinarySubtype;
         use std::str::FromStr;
 
-        let rt = create_async_runtime().unwrap();
+        let rt = create_interruptible_runtime().unwrap();
 
         rt.block_on(async {
             let client = Client::with_uri_str(MONGO_URI).await.unwrap();
@@ -571,7 +571,7 @@ mod tests {
     /// back (exercises bson_to_cell) and assert every column matches.
     #[pg_test]
     fn mongodb_types_write() {
-        let rt = create_async_runtime().unwrap();
+        let rt = create_interruptible_runtime().unwrap();
 
         // Drop the collection for idempotency.
         rt.block_on(async {
@@ -780,7 +780,7 @@ mod tests {
 
     #[pg_test]
     fn mongodb_objectid_roundtrip() {
-        let rt = create_async_runtime().unwrap();
+        let rt = create_interruptible_runtime().unwrap();
         let hex_id = "507f1f77bcf86cd799439011";
 
         rt.block_on(async {
