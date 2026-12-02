@@ -372,10 +372,9 @@ duckdb = { version = "=1.10506.0", features = [
 arrow-array-compat = { package = "arrow-array", version = "58", optional = true }
 arrow-json-compat = { package = "arrow-json", version = "58", optional = true }
 arrow-schema-compat = { package = "arrow-schema", version = "58", optional = true }
-libc = { version = "0.2.191" }
 
 [dev-dependencies]
 pgrx-tests = "=0.19.2"
-postgres = "0.19.14"
+libc = { version = "0.2.191" }
 tokio = { version = "1.54.1", features = ["rt", "net", "time"] }
 tokio-postgres = "0.7.18"
