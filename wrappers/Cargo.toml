@@ -17,7 +17,7 @@ pg15 = ["pgrx/pg15", "pgrx-tests/pg15", "supabase-wrappers/pg15"]
 pg16 = ["pgrx/pg16", "pgrx-tests/pg16", "supabase-wrappers/pg16"]
 pg17 = ["pgrx/pg17", "pgrx-tests/pg17", "supabase-wrappers/pg17"]
 pg18 = ["pgrx/pg18", "pgrx-tests/pg18", "supabase-wrappers/pg18"]
-pg_test = ["dep:postgres"]
+pg_test = []
 
 helloworld_fdw = []
 bigquery_fdw = [
@@ -373,8 +373,9 @@ arrow-array-compat = { package = "arrow-array", version = "58", optional = true 
 arrow-json-compat = { package = "arrow-json", version = "58", optional = true }
 arrow-schema-compat = { package = "arrow-schema", version = "58", optional = true }
 libc = { version = "0.2.191" }
-postgres = { version = "0.19.14", optional = true }
 
 [dev-dependencies]
 pgrx-tests = "=0.19.2"
 postgres = "0.19.14"
+tokio = { version = "1.54.1", features = ["rt", "net", "time"] }
+tokio-postgres = "0.7.18"
