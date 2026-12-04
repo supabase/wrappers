@@ -46,6 +46,8 @@ struct SlackFdw {
     // Connection state
     /// Slack API token (xoxb-* or xoxp-*)
     api_token: String,
+    /// Slack API base URL, without a trailing `/`
+    base_url: String,
     /// HTTP headers to send with all requests
     headers: Vec<(String, String)>,
     /// Optional workspace name for logging
@@ -476,7 +478,7 @@ impl SlackFdw {
         endpoint: &str,
         params: &[(String, String)],
     ) -> Result<http::Request, FdwError> {
-        let mut url = format!("https://slack.com/api/{endpoint}");
+        let mut url = format!("{}/{endpoint}", self.base_url);
 
         // Add query parameters if any
         if !params.is_empty() {
@@ -1109,6 +1111,10 @@ impl Guest for SlackFdw {
 
         // Get optional parameters
         let workspace = opts.get("workspace");
+        this.base_url = opts
+            .require_or("api_url", "https://slack.com/api")
+            .trim_end_matches('/')
+            .to_owned();
 
         // Set up authorization headers
         this.headers

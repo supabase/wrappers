@@ -88,6 +88,7 @@ We need to provide Postgres with the credentials to access Slack and any additio
         fdw_package_url '{See: "Available Versions"}',
         fdw_package_checksum '{See: "Available Versions"}',
         fdw_package_version '{See: "Available Versions"}', -- eg: 0.1.0
+        api_url 'https://slack.com/api', -- optional
         api_token_id '<key_ID>', -- The Key ID from Vault
         workspace 'your-workspace' -- Optional workspace name
       );
@@ -103,6 +104,7 @@ We need to provide Postgres with the credentials to access Slack and any additio
         fdw_package_url '{See: "Available Versions"}',
         fdw_package_checksum '{See: "Available Versions"}',
         fdw_package_version '{See: "Available Versions"}', -- eg: 0.1.0
+        api_url 'https://slack.com/api', -- optional
         api_token 'xoxb-your-slack-token',
         workspace 'your-workspace' -- Optional workspace name
       );
@@ -115,6 +117,7 @@ The full list of server options are below:
     - `api_token`:Slack Bot User OAuth Token, required if not using Vault.
     - `api_token_id`: Vault secret key ID storing the Slack token, required if using Vault.
 - `workspace` - Slack workspace name, optional.
+- `api_url` - Slack API base URL, optional. Defaults to `https://slack.com/api`.
 
 
 ### Create a schema
