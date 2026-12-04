@@ -525,6 +525,7 @@ This section describes important limitations and considerations when using this 
 - Messages older than the workspace retention policy are not accessible
 - Private channels require the `groups:history` and `groups:read` scopes
 - Direct messages require the `im:history` and `im:read` scopes
+- Column names must match the names in the entity tables above. Columns with any other name return NULL
 
 ## Troubleshooting
 

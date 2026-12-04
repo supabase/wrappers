@@ -99,6 +99,13 @@ static FDW_NAME: &str = "SlackFdw";
 /// Maximum number of rows returned per API request for pagination
 static BATCH_SIZE: u32 = 100;
 
+/// Pushes one cell per target column, picked by column name. Unknown names push NULL
+fn push_columns(ctx: &Context, row: &Row, cell_for: impl Fn(&str) -> Option<Cell>) {
+    for col in ctx.get_columns() {
+        row.push(cell_for(&col.name()).as_ref());
+    }
+}
+
 impl SlackFdw {
     fn init() {
         let instance = Self::default();
@@ -111,365 +118,130 @@ impl SlackFdw {
         unsafe { &mut (*INSTANCE) }
     }
 
-    // Map Slack UserGroup to PostgreSQL Row
-    fn usergroup_to_row(&self, usergroup: &UserGroup, row: &Row) -> Result<(), FdwError> {
-        // Basic information
-        row.push(Some(&Cell::String(usergroup.id.clone())));
-        row.push(Some(&Cell::String(usergroup.team_id.clone())));
-        row.push(Some(&Cell::String(usergroup.name.clone())));
-        row.push(Some(&Cell::String(usergroup.handle.clone())));
-
-        // Optional fields
-        if let Some(description) = &usergroup.description {
-            row.push(Some(&Cell::String(description.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(is_external) = usergroup.is_external {
-            row.push(Some(&Cell::Bool(is_external)));
-        } else {
-            row.push(None);
-        }
-
-        // Timestamps
-        row.push(Some(&Cell::I64(usergroup.date_create)));
-        row.push(Some(&Cell::I64(usergroup.date_update)));
-
-        if let Some(date_delete) = usergroup.date_delete {
-            row.push(Some(&Cell::I64(date_delete)));
-        } else {
-            row.push(None);
-        }
-
-        // Auto type
-        if let Some(auto_type) = &usergroup.auto_type {
-            row.push(Some(&Cell::String(auto_type.clone())));
-        } else {
-            row.push(None);
-        }
-
-        // User information
-        row.push(Some(&Cell::String(usergroup.created_by.clone())));
-
-        if let Some(updated_by) = &usergroup.updated_by {
-            row.push(Some(&Cell::String(updated_by.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(deleted_by) = &usergroup.deleted_by {
-            row.push(Some(&Cell::String(deleted_by.clone())));
-        } else {
-            row.push(None);
-        }
-
-        // Counts
-        if let Some(user_count) = usergroup.user_count {
-            row.push(Some(&Cell::I32(user_count)));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(channel_count) = usergroup.channel_count {
-            row.push(Some(&Cell::I32(channel_count)));
-        } else {
-            row.push(None);
-        }
-
-        Ok(())
+    fn usergroup_to_row(&self, usergroup: &UserGroup, ctx: &Context, row: &Row) {
+        push_columns(ctx, row, |name| match name {
+            "id" => Some(Cell::String(usergroup.id.clone())),
+            "team_id" => Some(Cell::String(usergroup.team_id.clone())),
+            "name" => Some(Cell::String(usergroup.name.clone())),
+            "handle" => Some(Cell::String(usergroup.handle.clone())),
+            "description" => usergroup.description.clone().map(Cell::String),
+            "is_external" => usergroup.is_external.map(Cell::Bool),
+            "date_create" => Some(Cell::I64(usergroup.date_create)),
+            "date_update" => Some(Cell::I64(usergroup.date_update)),
+            "date_delete" => usergroup.date_delete.map(Cell::I64),
+            "auto_type" => usergroup.auto_type.clone().map(Cell::String),
+            "created_by" => Some(Cell::String(usergroup.created_by.clone())),
+            "updated_by" => usergroup.updated_by.clone().map(Cell::String),
+            "deleted_by" => usergroup.deleted_by.clone().map(Cell::String),
+            "user_count" => usergroup.user_count.map(Cell::I32),
+            "channel_count" => usergroup.channel_count.map(Cell::I32),
+            _ => None,
+        });
     }
 
-    // Map UserGroupMembership to PostgreSQL Row
     fn usergroup_membership_to_row(
         &self,
         membership: &UserGroupMembership,
+        ctx: &Context,
         row: &Row,
-    ) -> Result<(), FdwError> {
-        row.push(Some(&Cell::String(membership.usergroup_id.clone())));
-        row.push(Some(&Cell::String(membership.usergroup_name.clone())));
-        row.push(Some(&Cell::String(membership.usergroup_handle.clone())));
-        row.push(Some(&Cell::String(membership.user_id.clone())));
-        Ok(())
+    ) {
+        push_columns(ctx, row, |name| match name {
+            "usergroup_id" => Some(Cell::String(membership.usergroup_id.clone())),
+            "usergroup_name" => Some(Cell::String(membership.usergroup_name.clone())),
+            "usergroup_handle" => Some(Cell::String(membership.usergroup_handle.clone())),
+            "user_id" => Some(Cell::String(membership.user_id.clone())),
+            _ => None,
+        });
     }
 
-    // Map Slack Message to PostgreSQL Row
-    fn message_to_row(&self, message: &Message, row: &Row) -> Result<(), FdwError> {
-        // Get channel_id
-        let channel_id = self.current_channel_id.clone().unwrap_or_default();
-
-        // Basic information
-        row.push(Some(&Cell::String(message.ts.clone())));
-
-        if let Some(user_id) = &message.user {
-            row.push(Some(&Cell::String(user_id.clone())));
-        } else {
-            row.push(None);
-        }
-
-        row.push(Some(&Cell::String(channel_id)));
-        row.push(Some(&Cell::String(message.text.clone())));
-
-        if let Some(thread_ts) = &message.thread_ts {
-            row.push(Some(&Cell::String(thread_ts.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(reply_count) = message.reply_count {
-            row.push(Some(&Cell::I32(reply_count)));
-        } else {
-            row.push(None);
-        }
-
-        Ok(())
+    fn message_to_row(&self, message: &Message, ctx: &Context, row: &Row) {
+        push_columns(ctx, row, |name| match name {
+            "ts" => Some(Cell::String(message.ts.clone())),
+            "user_id" => message.user.clone().map(Cell::String),
+            "channel_id" => Some(Cell::String(
+                self.current_channel_id.clone().unwrap_or_default(),
+            )),
+            "text" => Some(Cell::String(message.text.clone())),
+            "thread_ts" => message.thread_ts.clone().map(Cell::String),
+            "reply_count" => message.reply_count.map(Cell::I32),
+            _ => None,
+        });
     }
 
-    // Map Slack Channel to PostgreSQL Row
-    fn channel_to_row(&self, channel: &Channel, row: &Row) -> Result<(), FdwError> {
-        row.push(Some(&Cell::String(channel.id.clone())));
-        row.push(Some(&Cell::String(channel.name.clone())));
-        row.push(Some(&Cell::Bool(channel.is_private)));
-
-        // Convert unix timestamp to PostgreSQL timestamp
-        row.push(Some(&Cell::I64(channel.created)));
-
-        row.push(Some(&Cell::String(channel.creator.clone())));
-
-        Ok(())
+    fn channel_to_row(&self, channel: &Channel, ctx: &Context, row: &Row) {
+        push_columns(ctx, row, |name| match name {
+            "id" => Some(Cell::String(channel.id.clone())),
+            "name" => Some(Cell::String(channel.name.clone())),
+            "is_private" => Some(Cell::Bool(channel.is_private)),
+            "created" => Some(Cell::I64(channel.created)),
+            "creator" => Some(Cell::String(channel.creator.clone())),
+            _ => None,
+        });
     }
 
-    // Map Slack File to PostgreSQL Row
-    fn file_to_row(&self, file: &File, row: &Row) -> Result<(), FdwError> {
-        row.push(Some(&Cell::String(file.id.clone())));
-        row.push(Some(&Cell::String(file.name.clone())));
-        row.push(Some(&Cell::String(file.title.clone())));
-        row.push(Some(&Cell::String(file.mimetype.clone())));
-        row.push(Some(&Cell::I64(file.size)));
-
-        if let Some(url) = &file.url_private {
-            row.push(Some(&Cell::String(url.clone())));
-        } else {
-            row.push(None);
-        }
-
-        row.push(Some(&Cell::String(file.user.clone())));
-
-        // Convert unix timestamp to PostgreSQL timestamp
-        row.push(Some(&Cell::I64(file.created)));
-
-        Ok(())
+    fn file_to_row(&self, file: &File, ctx: &Context, row: &Row) {
+        push_columns(ctx, row, |name| match name {
+            "id" => Some(Cell::String(file.id.clone())),
+            "name" => Some(Cell::String(file.name.clone())),
+            "title" => Some(Cell::String(file.title.clone())),
+            "mimetype" => Some(Cell::String(file.mimetype.clone())),
+            "size" => Some(Cell::I64(file.size)),
+            "url_private" => file.url_private.clone().map(Cell::String),
+            "user_id" => Some(Cell::String(file.user.clone())),
+            "created" => Some(Cell::I64(file.created)),
+            _ => None,
+        });
     }
 
-    // Map Slack TeamInfo to PostgreSQL Row
-    fn team_info_to_row(&self, team_info: &TeamInfo, row: &Row) -> Result<(), FdwError> {
-        row.push(Some(&Cell::String(team_info.id.clone())));
-        row.push(Some(&Cell::String(team_info.name.clone())));
-        row.push(Some(&Cell::String(team_info.domain.clone())));
-        row.push(Some(&Cell::String(team_info.email_domain.clone())));
-
-        Ok(())
+    fn team_info_to_row(&self, team_info: &TeamInfo, ctx: &Context, row: &Row) {
+        push_columns(ctx, row, |name| match name {
+            "id" => Some(Cell::String(team_info.id.clone())),
+            "name" => Some(Cell::String(team_info.name.clone())),
+            "domain" => Some(Cell::String(team_info.domain.clone())),
+            "email_domain" => Some(Cell::String(team_info.email_domain.clone())),
+            _ => None,
+        });
     }
 
-    // Map Slack User to PostgreSQL Row
-    fn user_to_row(&self, user: &User, row: &Row) -> Result<(), FdwError> {
-        // Basic information
-        row.push(Some(&Cell::String(user.id.clone()))); // id
-        row.push(Some(&Cell::String(user.name.clone()))); // name
-
-        // Name and profile fields
-        if let Some(real_name) = &user.real_name {
-            row.push(Some(&Cell::String(real_name.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(display_name) = &user.profile.display_name {
-            row.push(Some(&Cell::String(display_name.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(display_name_normalized) = &user.profile.display_name_normalized {
-            row.push(Some(&Cell::String(display_name_normalized.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(real_name_normalized) = &user.profile.real_name_normalized {
-            row.push(Some(&Cell::String(real_name_normalized.clone())));
-        } else {
-            row.push(None);
-        }
-
-        // Contact information
-        if let Some(email) = &user.profile.email {
-            row.push(Some(&Cell::String(email.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(phone) = &user.profile.phone {
-            row.push(Some(&Cell::String(phone.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(skype) = &user.profile.skype {
-            row.push(Some(&Cell::String(skype.clone())));
-        } else {
-            row.push(None);
-        }
-
-        // Role information
-        if let Some(is_admin) = user.is_admin {
-            row.push(Some(&Cell::Bool(is_admin)));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(is_owner) = user.is_owner {
-            row.push(Some(&Cell::Bool(is_owner)));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(is_primary_owner) = user.is_primary_owner {
-            row.push(Some(&Cell::Bool(is_primary_owner)));
-        } else {
-            row.push(None);
-        }
-
-        row.push(Some(&Cell::Bool(user.is_bot))); // is_bot
-
-        if let Some(is_app_user) = user.is_app_user {
-            row.push(Some(&Cell::Bool(is_app_user)));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(is_restricted) = user.is_restricted {
-            row.push(Some(&Cell::Bool(is_restricted)));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(is_ultra_restricted) = user.is_ultra_restricted {
-            row.push(Some(&Cell::Bool(is_ultra_restricted)));
-        } else {
-            row.push(None);
-        }
-
-        row.push(Some(&Cell::Bool(user.deleted))); // deleted
-
-        // Status information
-        if let Some(status_text) = &user.profile.status_text {
-            row.push(Some(&Cell::String(status_text.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(status_emoji) = &user.profile.status_emoji {
-            row.push(Some(&Cell::String(status_emoji.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(status_expiration) = user.profile.status_expiration {
-            row.push(Some(&Cell::I64(status_expiration)));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(title) = &user.profile.title {
-            row.push(Some(&Cell::String(title.clone())));
-        } else {
-            row.push(None);
-        }
-
-        // Team information
-        if let Some(team_id) = &user.team_id {
-            row.push(Some(&Cell::String(team_id.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(team) = &user.profile.team {
-            row.push(Some(&Cell::String(team.clone())));
-        } else {
-            row.push(None);
-        }
-
-        // Time zone information
-        if let Some(tz) = &user.tz {
-            row.push(Some(&Cell::String(tz.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(tz_label) = &user.tz_label {
-            row.push(Some(&Cell::String(tz_label.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(tz_offset) = user.tz_offset {
-            row.push(Some(&Cell::I32(tz_offset)));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(locale) = &user.locale {
-            row.push(Some(&Cell::String(locale.clone())));
-        } else {
-            row.push(None);
-        }
-
-        // Avatar/image URLs
-        if let Some(image_24) = &user.profile.image_24 {
-            row.push(Some(&Cell::String(image_24.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(image_48) = &user.profile.image_48 {
-            row.push(Some(&Cell::String(image_48.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(image_72) = &user.profile.image_72 {
-            row.push(Some(&Cell::String(image_72.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(image_192) = &user.profile.image_192 {
-            row.push(Some(&Cell::String(image_192.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(image_512) = &user.profile.image_512 {
-            row.push(Some(&Cell::String(image_512.clone())));
-        } else {
-            row.push(None);
-        }
-
-        // Miscellaneous
-        if let Some(color) = &user.color {
-            row.push(Some(&Cell::String(color.clone())));
-        } else {
-            row.push(None);
-        }
-
-        if let Some(updated) = user.updated {
-            row.push(Some(&Cell::I64(updated)));
-        } else {
-            row.push(None);
-        }
-
-        Ok(())
+    fn user_to_row(&self, user: &User, ctx: &Context, row: &Row) {
+        let profile = &user.profile;
+        push_columns(ctx, row, |name| match name {
+            "id" => Some(Cell::String(user.id.clone())),
+            "name" => Some(Cell::String(user.name.clone())),
+            "real_name" => user.real_name.clone().map(Cell::String),
+            "display_name" => profile.display_name.clone().map(Cell::String),
+            "display_name_normalized" => profile.display_name_normalized.clone().map(Cell::String),
+            "real_name_normalized" => profile.real_name_normalized.clone().map(Cell::String),
+            "email" => profile.email.clone().map(Cell::String),
+            "phone" => profile.phone.clone().map(Cell::String),
+            "skype" => profile.skype.clone().map(Cell::String),
+            "is_admin" => user.is_admin.map(Cell::Bool),
+            "is_owner" => user.is_owner.map(Cell::Bool),
+            "is_primary_owner" => user.is_primary_owner.map(Cell::Bool),
+            "is_bot" => Some(Cell::Bool(user.is_bot)),
+            "is_app_user" => user.is_app_user.map(Cell::Bool),
+            "is_restricted" => user.is_restricted.map(Cell::Bool),
+            "is_ultra_restricted" => user.is_ultra_restricted.map(Cell::Bool),
+            "deleted" => Some(Cell::Bool(user.deleted)),
+            "status_text" => profile.status_text.clone().map(Cell::String),
+            "status_emoji" => profile.status_emoji.clone().map(Cell::String),
+            "status_expiration" => profile.status_expiration.map(Cell::I64),
+            "title" => profile.title.clone().map(Cell::String),
+            "team_id" => user.team_id.clone().map(Cell::String),
+            "team" => profile.team.clone().map(Cell::String),
+            "tz" => user.tz.clone().map(Cell::String),
+            "tz_label" => user.tz_label.clone().map(Cell::String),
+            "tz_offset" => user.tz_offset.map(Cell::I32),
+            "locale" => user.locale.clone().map(Cell::String),
+            "image_24" => profile.image_24.clone().map(Cell::String),
+            "image_48" => profile.image_48.clone().map(Cell::String),
+            "image_72" => profile.image_72.clone().map(Cell::String),
+            "image_192" => profile.image_192.clone().map(Cell::String),
+            "image_512" => profile.image_512.clone().map(Cell::String),
+            "color" => user.color.clone().map(Cell::String),
+            "updated" => user.updated.map(Cell::I64),
+            _ => None,
+        });
     }
 
     // Create a request for the Slack API
@@ -1203,7 +975,7 @@ impl Guest for SlackFdw {
                 let user = &this.users[this.result_index];
 
                 // Convert user to row
-                this.user_to_row(user, row)?;
+                this.user_to_row(user, ctx, row);
 
                 this.result_index += 1;
                 Ok(Some(0))
@@ -1229,7 +1001,7 @@ impl Guest for SlackFdw {
                 let usergroup = &this.user_groups[this.result_index];
 
                 // Convert user group to row
-                this.usergroup_to_row(usergroup, row)?;
+                this.usergroup_to_row(usergroup, ctx, row);
 
                 this.result_index += 1;
                 Ok(Some(0))
@@ -1255,7 +1027,7 @@ impl Guest for SlackFdw {
                 let membership = &this.user_group_memberships[this.result_index];
 
                 // Convert membership to row
-                this.usergroup_membership_to_row(membership, row)?;
+                this.usergroup_membership_to_row(membership, ctx, row);
 
                 this.result_index += 1;
                 Ok(Some(0))
@@ -1285,7 +1057,7 @@ impl Guest for SlackFdw {
                 let message = &this.messages[this.result_index];
 
                 // Convert message to row
-                this.message_to_row(message, row)?;
+                this.message_to_row(message, ctx, row);
 
                 this.result_index += 1;
                 Ok(Some(0))
@@ -1315,7 +1087,7 @@ impl Guest for SlackFdw {
                 let channel = &this.channels[this.result_index];
 
                 // Convert channel to row
-                this.channel_to_row(channel, row)?;
+                this.channel_to_row(channel, ctx, row);
 
                 this.result_index += 1;
                 Ok(Some(0))
@@ -1333,7 +1105,7 @@ impl Guest for SlackFdw {
                 let file = &this.files[this.result_index];
 
                 // Convert file to row
-                this.file_to_row(file, row)?;
+                this.file_to_row(file, ctx, row);
 
                 this.result_index += 1;
                 Ok(Some(0))
@@ -1348,7 +1120,7 @@ impl Guest for SlackFdw {
                 let team_info = this.team_info.as_ref().unwrap();
 
                 // Convert team info to row
-                this.team_info_to_row(team_info, row)?;
+                this.team_info_to_row(team_info, ctx, row);
 
                 this.result_index += 1;
                 Ok(Some(0))
