@@ -1,0 +1,14 @@
+services:
+  wiremock:
+    container_name: wiremock-local
+    image: wiremock/wiremock:3.13.2
+    ports:
+      - "8097:8080"
+    volumes:
+      - ../dockerfiles/wiremock:/home/wiremock
+    command: ["--verbose"]
+    healthcheck:
+      test: curl --fail http://localhost:8080/__admin/health || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 3

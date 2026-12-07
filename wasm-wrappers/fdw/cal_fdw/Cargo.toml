@@ -1,6 +1,6 @@
 [package]
 name = "cal_fdw"
-version = "0.2.0"
+version = "0.2.1"
 edition = { workspace = true }
 homepage = { workspace = true }
 rust-version = { workspace = true }
@@ -23,3 +23,7 @@ crate-type = ["cdylib"]
 wit-bindgen-rt = "0.41.0"
 serde_json = "1.0"
 chrono = "0.4.38"
+
+[dev-dependencies]
+postgres = "0.19"
+ureq = { version = "3", default-features = false }

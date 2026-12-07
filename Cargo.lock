@@ -1776,10 +1776,12 @@ dependencies = [
 
 [[package]]
 name = "cal_fdw"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
+ "postgres",
  "serde_json",
+ "ureq",
  "wit-bindgen-rt",
 ]
 
