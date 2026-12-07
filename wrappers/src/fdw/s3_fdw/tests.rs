@@ -336,4 +336,22 @@ mod tests {
         let server = setup_unresponsive_server();
         server.assert_statement_timeout("SELECT * from s3_table");
     }
+
+    #[test]
+    fn s3_parquet_backend_cancellable() {
+        let server = setup_staged_parquet_server();
+        server.assert_cancellable("SELECT * from s3_parquet_table");
+    }
+
+    #[test]
+    fn s3_parquet_backend_terminable() {
+        let server = setup_staged_parquet_server();
+        server.assert_terminable("SELECT * from s3_parquet_table");
+    }
+
+    #[test]
+    fn s3_parquet_backend_statement_timeout() {
+        let server = setup_staged_parquet_server();
+        server.assert_statement_timeout("SELECT * from s3_parquet_table");
+    }
 }

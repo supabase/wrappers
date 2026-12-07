@@ -152,11 +152,18 @@ mod server {
         /// Runs the query with a short `statement_timeout` to test that the
         /// backend honours it while stuck on the unresponsive server.
         pub(crate) fn assert_statement_timeout(&self, query: &str) {
-            let query_result = self.run_and_interrupt(query, Interrupt::StatementTimeout);
+            let (query_result, session_reuse) =
+                self.run_and_interrupt(query, Interrupt::StatementTimeout);
 
             assert!(
                 matches!(&query_result, Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED)),
                 "query should have been cancelled by statement_timeout, got {query_result:?}"
+            );
+
+            // Like a cancel, the session must stay usable after the timeout.
+            assert!(
+                matches!(session_reuse, Some(Ok(1))),
+                "session should be reusable after statement_timeout, got {session_reuse:?}"
             );
         }
 
