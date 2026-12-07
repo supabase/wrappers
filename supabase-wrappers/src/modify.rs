@@ -542,6 +542,7 @@ pub(super) extern "C-unwind" fn exec_foreign_insert<
 
         let state_addr = state.as_ptr() as usize;
         let rinfo_addr = rinfo as usize;
+        let prev_ctx_addr = pg_sys::CurrentMemoryContext as usize;
         // On cancel / termination an error unwinds out of the FDW call and
         // Postgres never calls `end_foreign_modify`, so drop the state here
         // and rethrow.
@@ -552,6 +553,10 @@ pub(super) extern "C-unwind" fn exec_foreign_insert<
             })
         }))
         .catch_others(|e| {
+            // `switch_to` doesn't restore the memory context when unwinding,
+            // so `tmp_ctx` is still current. Restore the previous one first,
+            // as dropping the state deletes `tmp_ctx`.
+            pg_sys::CurrentMemoryContext = prev_ctx_addr as pg_sys::MemoryContext;
             drop_fdw_modify_state(state_addr as *mut FdwModifyState<E, W>);
             (*(rinfo_addr as *mut pg_sys::ResultRelInfo)).ri_FdwState =
                 ptr::null::<FdwModifyState<E, W>>() as _;
@@ -597,6 +602,7 @@ pub(super) extern "C-unwind" fn exec_foreign_delete<
 
         let state_addr = state.as_ptr() as usize;
         let rinfo_addr = rinfo as usize;
+        let prev_ctx_addr = pg_sys::CurrentMemoryContext as usize;
         // On cancel / termination an error unwinds out of the FDW call and
         // Postgres never calls `end_foreign_modify`, so drop the state here
         // and rethrow.
@@ -611,6 +617,10 @@ pub(super) extern "C-unwind" fn exec_foreign_delete<
             })
         }))
         .catch_others(|e| {
+            // `switch_to` doesn't restore the memory context when unwinding,
+            // so `tmp_ctx` is still current. Restore the previous one first,
+            // as dropping the state deletes `tmp_ctx`.
+            pg_sys::CurrentMemoryContext = prev_ctx_addr as pg_sys::MemoryContext;
             drop_fdw_modify_state(state_addr as *mut FdwModifyState<E, W>);
             (*(rinfo_addr as *mut pg_sys::ResultRelInfo)).ri_FdwState =
                 ptr::null::<FdwModifyState<E, W>>() as _;
@@ -645,6 +655,7 @@ pub(super) extern "C-unwind" fn exec_foreign_update<
 
         let state_addr = state.as_ptr() as usize;
         let rinfo_addr = rinfo as usize;
+        let prev_ctx_addr = pg_sys::CurrentMemoryContext as usize;
         // On cancel / termination an error unwinds out of the FDW call and
         // Postgres never calls `end_foreign_modify`, so drop the state here
         // and rethrow.
@@ -681,6 +692,10 @@ pub(super) extern "C-unwind" fn exec_foreign_update<
             })
         }))
         .catch_others(|e| {
+            // `switch_to` doesn't restore the memory context when unwinding,
+            // so `tmp_ctx` is still current. Restore the previous one first,
+            // as dropping the state deletes `tmp_ctx`.
+            pg_sys::CurrentMemoryContext = prev_ctx_addr as pg_sys::MemoryContext;
             drop_fdw_modify_state(state_addr as *mut FdwModifyState<E, W>);
             (*(rinfo_addr as *mut pg_sys::ResultRelInfo)).ri_FdwState =
                 ptr::null::<FdwModifyState<E, W>>() as _;
