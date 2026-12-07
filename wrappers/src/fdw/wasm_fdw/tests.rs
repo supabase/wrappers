@@ -4,6 +4,8 @@ mod tests {
     #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
+    #[cfg(test)]
+    use std::time::Duration;
 
     #[pg_test]
     fn wasm_smoketest() {
@@ -1084,7 +1086,7 @@ mod tests {
     #[test]
     fn wasm_backend_statement_timeout() {
         let server = setup_unresponsive_server();
-        server.assert_statement_timeout("SELECT * from clerk_table");
+        server.assert_statement_timeout_after("SELECT * from clerk_table", Duration::from_secs(5));
     }
 
     #[test]
@@ -1102,6 +1104,9 @@ mod tests {
     #[test]
     fn wasm_insert_backend_statement_timeout() {
         let server = setup_unresponsive_server();
-        server.assert_statement_timeout("INSERT INTO clerk_table (id, attrs) VALUES ('x', '{}')");
+        server.assert_statement_timeout_after(
+            "INSERT INTO clerk_table (id, attrs) VALUES ('x', '{}')",
+            Duration::from_secs(5),
+        );
     }
 }
