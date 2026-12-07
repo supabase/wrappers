@@ -1085,6 +1085,13 @@ mod tests {
 
     #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
+    fn wasm_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from clerk_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
     fn wasm_insert_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("INSERT INTO clerk_table (id, attrs) VALUES ('x', '{}')");
@@ -1095,5 +1102,12 @@ mod tests {
     fn wasm_insert_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("INSERT INTO clerk_table (id, attrs) VALUES ('x', '{}')");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn wasm_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("INSERT INTO clerk_table (id, attrs) VALUES ('x', '{}')");
     }
 }

@@ -272,4 +272,11 @@ mod tests {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from duckdb_table");
     }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn duckdb_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from duckdb_table");
+    }
 }

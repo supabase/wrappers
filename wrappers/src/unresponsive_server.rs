@@ -122,8 +122,20 @@ mod server {
             );
         }
 
-        /// Runs the query in one session and interrupts it from another one.
-        /// Interrupt can be either `pg_cancel_backend` or `pg_terminate_backend`.
+        /// Runs the query with a short `statement_timeout` to test that the
+        /// backend honours it while stuck on the unresponsive server.
+        pub(crate) fn assert_statement_timeout(&self, query: &str) {
+            let query_result = self.run_and_interrupt(query, Interrupt::StatementTimeout);
+
+            assert!(
+                matches!(&query_result, Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED)),
+                "query should have been cancelled by statement_timeout, got {query_result:?}"
+            );
+        }
+
+        /// Runs the query in one session and interrupts it. Interrupt can be
+        /// `pg_cancel_backend` or `pg_terminate_backend` called from another
+        /// session, or a `statement_timeout` set in the query's own session.
         /// If the backend doesn't interrupt the query within 10 seconds, the
         /// mock connections are closed to unblock it (instead of crashing the
         /// shared Postgres instance with a sigkill) and the test fails.
@@ -161,6 +173,12 @@ mod server {
                         .await
                         .unwrap()
                         .get(0);
+                    if let Some(timeout) = interrupt.statement_timeout() {
+                        client
+                            .batch_execute(&format!("SET statement_timeout = '{timeout}'"))
+                            .await
+                            .unwrap();
+                    }
                     pid_sender.send(pid).unwrap();
 
                     let _ = result_sender.send(client.batch_execute(&query).await);
@@ -190,14 +208,17 @@ mod server {
                 thread::sleep(Duration::from_millis(100));
             }
 
-            // Actually send the interrupt command
-            let sent: bool = pgrx_tests::client()
-                .unwrap()
-                .0
-                .query_one(&format!("SELECT {}($1)", interrupt.sql_function()), &[&pid])
-                .unwrap()
-                .get(0);
-            assert!(sent, "{}({pid}) returned false", interrupt.sql_function());
+            // Actually send the interrupt command. A statement timeout fires
+            // on its own, so there is nothing to send for it.
+            if let Some(function) = interrupt.sql_function() {
+                let sent: bool = pgrx_tests::client()
+                    .unwrap()
+                    .0
+                    .query_one(&format!("SELECT {function}($1)"), &[&pid])
+                    .unwrap()
+                    .get(0);
+                assert!(sent, "{function}({pid}) returned false");
+            }
 
             // Wait for the interrupt to succeed for 10 seconds. After that,
             // close the mock connections so the backend's blocking I/O fails
@@ -238,14 +259,26 @@ mod server {
         Cancel,
         /// Backend is interrupted by calling `pg_terminate_backend`
         Terminate,
+        /// Backend is interrupted by its own `statement_timeout` expiring
+        StatementTimeout,
     }
 
     impl Interrupt {
-        /// Return the sql function name used to interrupt a backend
-        fn sql_function(self) -> &'static str {
+        /// Return the sql function name used to interrupt a backend, if any
+        fn sql_function(self) -> Option<&'static str> {
             match self {
-                Interrupt::Cancel => "pg_cancel_backend",
-                Interrupt::Terminate => "pg_terminate_backend",
+                Interrupt::Cancel => Some("pg_cancel_backend"),
+                Interrupt::Terminate => Some("pg_terminate_backend"),
+                Interrupt::StatementTimeout => None,
+            }
+        }
+
+        /// Return the `statement_timeout` to set before running the query, if any.
+        /// It must be long enough for the query to reach the unresponsive server.
+        fn statement_timeout(self) -> Option<&'static str> {
+            match self {
+                Interrupt::StatementTimeout => Some("5s"),
+                Interrupt::Cancel | Interrupt::Terminate => None,
             }
         }
     }

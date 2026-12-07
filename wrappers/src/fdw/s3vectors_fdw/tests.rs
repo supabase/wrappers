@@ -141,6 +141,13 @@ mod tests {
 
     #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
+    fn s3vectors_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from s3_vectors_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
     fn s3vectors_insert_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable(
@@ -153,6 +160,15 @@ mod tests {
     fn s3vectors_insert_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable(
+            "INSERT INTO s3_vectors_table (key, data) VALUES ('k', '[1.0, 2.0, 1.0]')",
+        );
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn s3vectors_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout(
             "INSERT INTO s3_vectors_table (key, data) VALUES ('k', '[1.0, 2.0, 1.0]')",
         );
     }

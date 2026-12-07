@@ -447,4 +447,11 @@ mod tests {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from redis_table");
     }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn redis_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from redis_table");
+    }
 }

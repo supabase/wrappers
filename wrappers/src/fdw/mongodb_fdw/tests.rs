@@ -888,6 +888,13 @@ mod tests {
 
     #[test]
     #[ignore = "backend gets stuck due to blocking I/O"]
+    fn mongodb_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from mongodb_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
     fn mongodb_insert_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("INSERT INTO mongodb_table (_id) VALUES ('1')");
@@ -898,5 +905,12 @@ mod tests {
     fn mongodb_insert_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("INSERT INTO mongodb_table (_id) VALUES ('1')");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn mongodb_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("INSERT INTO mongodb_table (_id) VALUES ('1')");
     }
 }
