@@ -149,19 +149,12 @@ mod server {
             );
         }
 
-        /// Runs the query with a `statement_timeout` of `DEFAULT_STATEMENT_TIMEOUT`
+        /// Runs the query with a `statement_timeout` of `STATEMENT_TIMEOUT`
         /// to test that the backend honours it while stuck on the unresponsive
         /// server.
         pub(crate) fn assert_statement_timeout(&self, query: &str) {
-            self.assert_statement_timeout_after(query, DEFAULT_STATEMENT_TIMEOUT);
-        }
-
-        /// Runs the query with a `statement_timeout` of `timeout` argument
-        /// to test that the backend honours it while stuck on the unresponsive
-        /// server.
-        pub(crate) fn assert_statement_timeout_after(&self, query: &str, timeout: Duration) {
             let (query_result, session_reuse) =
-                self.run_and_interrupt(query, Interrupt::StatementTimeout(timeout));
+                self.run_and_interrupt(query, Interrupt::StatementTimeout);
 
             assert!(
                 matches!(&query_result, Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED)),
@@ -321,7 +314,11 @@ mod server {
         let _ = stream.flush();
     }
 
-    const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(2);
+    /// `statement_timeout` used by `assert_statement_timeout`. It must be long
+    /// enough for the query to reach the unresponsive server (e.g. Wasm FDWs
+    /// load their module first), and below the 10s the harness waits for an
+    /// interrupt.
+    const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// How a backend is interrupted
     #[derive(Clone, Copy)]
@@ -331,7 +328,7 @@ mod server {
         /// Backend is interrupted by calling `pg_terminate_backend`
         Terminate,
         /// Backend is interrupted by its own `statement_timeout` expiring
-        StatementTimeout(Duration),
+        StatementTimeout,
     }
 
     impl Interrupt {
@@ -340,15 +337,14 @@ mod server {
             match self {
                 Interrupt::Cancel => Some("pg_cancel_backend"),
                 Interrupt::Terminate => Some("pg_terminate_backend"),
-                Interrupt::StatementTimeout(_) => None,
+                Interrupt::StatementTimeout => None,
             }
         }
 
         /// Return the `statement_timeout` to set before running the query, if any.
-        /// It must be long enough for the query to reach the unresponsive server.
         fn statement_timeout(self) -> Option<Duration> {
             match self {
-                Interrupt::StatementTimeout(timeout) => Some(timeout),
+                Interrupt::StatementTimeout => Some(STATEMENT_TIMEOUT),
                 Interrupt::Cancel | Interrupt::Terminate => None,
             }
         }

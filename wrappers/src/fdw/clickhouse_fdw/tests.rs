@@ -1481,11 +1481,15 @@ mod tests {
                          HANDLER click_house_fdw_handler VALIDATOR click_house_fdw_validator"#,
         );
 
+        // The driver's default 500ms connection_timeout covers the handshake,
+        // which the unresponsive server never answers, so it would fail the
+        // query before statement_timeout fires. Raise it above the 10s the
+        // harness waits for an interrupt.
         server.execute(&format!(
             r#"CREATE SERVER clickhouse_server
                          FOREIGN DATA WRAPPER clickhouse_wrapper
                          OPTIONS (
-                            conn_string 'tcp://default:default@localhost:{port}/default'
+                            conn_string 'tcp://default:default@localhost:{port}/default?connection_timeout=30s'
                          )"#
         ));
 
