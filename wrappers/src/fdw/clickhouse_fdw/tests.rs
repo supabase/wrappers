@@ -10,6 +10,9 @@ mod tests {
     };
     use supabase_wrappers::prelude::create_async_runtime;
 
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
+
     #[pg_test]
     fn clickhouse_smoketest() {
         Spi::connect_mut(|c| {
@@ -1465,5 +1468,81 @@ mod tests {
             ])),
             r#"['a',null,'b\'c']"#
         );
+    }
+
+    /// Start an unrespnsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER clickhouse_wrapper
+                         HANDLER click_house_fdw_handler VALIDATOR click_house_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER clickhouse_server
+                         FOREIGN DATA WRAPPER clickhouse_wrapper
+                         OPTIONS (
+                            conn_string 'tcp://default:default@localhost:{port}/default'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE clickhouse_table (id bigint)
+                  SERVER clickhouse_server
+                  OPTIONS (
+                    table 'test_table',
+                    rowid_column 'id',
+                    stream_buffer_size '512'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn clickhouse_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from clickhouse_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn clickhouse_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from clickhouse_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn clickhouse_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from clickhouse_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn clickhouse_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO clickhouse_table (id) VALUES (1)");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn clickhouse_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO clickhouse_table (id) VALUES (1)");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn clickhouse_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("INSERT INTO clickhouse_table (id) VALUES (1)");
     }
 }

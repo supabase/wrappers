@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
     use serde_json::json;
     use std::str::FromStr;
@@ -496,5 +498,81 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "expected connect_timeout_ms/request_timeout_ms to bound the failure, took {elapsed:?}"
         );
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER iceberg_wrapper
+                         HANDLER iceberg_fdw_handler VALIDATOR iceberg_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER iceberg_server
+                         FOREIGN DATA WRAPPER iceberg_wrapper
+                         OPTIONS (
+                           aws_access_key_id 'admin',
+                           aws_secret_access_key 'password',
+                           catalog_uri 'http://127.0.0.1:{port}',
+                           warehouse 'warehouse',
+                           "s3.endpoint" 'http://127.0.0.1:{port}'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE iceberg_table (id bigint)
+                  SERVER iceberg_server
+                  OPTIONS ("table" 'docs_example.bids', rowid_column 'id')
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn iceberg_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from iceberg_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn iceberg_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from iceberg_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn iceberg_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from iceberg_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn iceberg_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO iceberg_table (id) VALUES (1)");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn iceberg_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO iceberg_table (id) VALUES (1)");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn iceberg_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("INSERT INTO iceberg_table (id) VALUES (1)");
     }
 }

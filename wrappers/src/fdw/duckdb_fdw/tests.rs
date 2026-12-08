@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
     use serde_json::json;
     use std::str::FromStr;
@@ -217,5 +219,64 @@ mod tests {
             ])),
             "['a',null,'b''c']"
         );
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER duckdb_wrapper
+                         HANDLER duckdb_fdw_handler VALIDATOR duckdb_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER duckdb_server
+                         FOREIGN DATA WRAPPER duckdb_wrapper
+                         OPTIONS (
+                            type 's3',
+                            key_id 'admin',
+                            secret 'password',
+                            region 'us-east-1',
+                            endpoint '127.0.0.1:{port}',
+                            url_style 'path',
+                            use_ssl 'false'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE duckdb_table (id bigint)
+                  SERVER duckdb_server
+                  OPTIONS (
+                    table '''s3://warehouse/test_data.csv'''
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn duckdb_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from duckdb_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn duckdb_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from duckdb_table");
+    }
+
+    #[test]
+    #[ignore = "backend gets stuck due to blocking I/O"]
+    fn duckdb_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from duckdb_table");
     }
 }
