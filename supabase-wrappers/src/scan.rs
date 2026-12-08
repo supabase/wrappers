@@ -4,7 +4,7 @@ use pgrx::{
     list::List,
     memcx::MemCx,
     memcxt::PgMemoryContexts,
-    pg_sys::{Datum, MemoryContext, MemoryContextData, Oid, ParamKind},
+    pg_sys::{Datum, MemoryContext, Oid, ParamKind},
     prelude::*,
 };
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ use crate::interface::{
     Aggregate, AggregateKind, Cell, Column, ExprEval, Limit, Param, Qual, Row, Sort, Value,
 };
 use crate::limit::*;
-use crate::memctx;
+use crate::memctx::{self, ContextOwned};
 use crate::options::options_to_hashmap;
 use crate::polyfill;
 use crate::prelude::ForeignDataWrapper;
@@ -62,8 +62,8 @@ pub(crate) struct FdwState<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> {
     pub(crate) aggregates: Vec<Aggregate>,
     pub(crate) group_by: Vec<Column>,
 
-    // temporary memory context per foreign table, created under Wrappers root
-    // memory context
+    // a memory context used during the callbacks to an FDW instance. It is a
+    // child of the planner or executor's query context.
     tmp_ctx: MemoryContext,
 
     // query result list
@@ -169,25 +169,18 @@ impl<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> FdwState<E, W> {
     }
 }
 
-impl<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> Drop for FdwState<E, W> {
-    fn drop(&mut self) {
-        // drop foreign data wrapper instance
-        self.instance.take();
+/// Owner of the scan state. Its lifetime is tied to the planner's or
+/// executor's query context. See [`ContextOwned`] on how this works.
+pub(crate) type ScanStateOwner<E, W> = ContextOwned<FdwState<E, W>>;
 
-        // remove the allocated memory context
-        unsafe {
-            memctx::delete_wrappers_memctx(self.tmp_ctx);
-            self.tmp_ctx = ptr::null::<MemoryContextData>() as _;
-        }
+/// Extracts the scan state from `owner` and returns it
+pub(crate) unsafe fn get_scan_state<'a, E: Into<ErrorReport>, W: ForeignDataWrapper<E>>(
+    owner: *mut c_void,
+) -> &'a mut FdwState<E, W> {
+    match unsafe { ScanStateOwner::<E, W>::get_mut(owner) } {
+        Some(state) => state,
+        None => pgrx::error!("foreign scan state is not initialized"),
     }
-}
-
-// drop the scan state, so the inner fdw instance can be dropped too
-unsafe fn drop_fdw_state<E: Into<ErrorReport>, W: ForeignDataWrapper<E>>(
-    fdw_state: *mut FdwState<E, W>,
-) {
-    let boxed_fdw_state = unsafe { Box::from_raw(fdw_state) };
-    drop(boxed_fdw_state);
 }
 
 /// This struct is a serializable state of the planning time data needed to
@@ -810,9 +803,10 @@ pub(super) extern "C-unwind" fn get_foreign_rel_size<
 ) {
     debug2!("---> get_foreign_rel_size");
     unsafe {
-        // create memory context for scan
+        // create memory context for scan, under the planner's context
+        let planner_ctx = (*root).planner_cxt;
         let ctx_name = format!("Wrappers_scan_{}", foreigntableid.to_u32());
-        let ctx = memctx::create_wrappers_memctx(&ctx_name);
+        let ctx = memctx::create_child_memctx(planner_ctx, &ctx_name);
 
         // create scan state
         let mut state = FdwState::<E, W>::new(foreigntableid, ctx);
@@ -850,8 +844,8 @@ pub(super) extern "C-unwind" fn get_foreign_rel_size<
         (*baserel).rows = rows as f64;
         (*(*baserel).reltarget).width = width;
 
-        // save the state for following callbacks
-        (*baserel).fdw_private = Box::leak(Box::new(state)) as *mut FdwState<E, W> as _;
+        // save the state for following callbacks, owned by the planner's context
+        (*baserel).fdw_private = ScanStateOwner::new_in(planner_ctx, state) as _;
     }
 }
 
@@ -866,7 +860,7 @@ pub(super) extern "C-unwind" fn get_foreign_paths<
 ) {
     debug2!("---> get_foreign_paths");
     unsafe {
-        let state = PgBox::<FdwState<E, W>>::from_pg((*baserel).fdw_private as _);
+        let state = get_scan_state::<E, W>((*baserel).fdw_private);
 
         // get startup cost from foreign table options
         let startup_cost = state
@@ -916,7 +910,7 @@ pub(super) extern "C-unwind" fn get_foreign_plan<E: Into<ErrorReport>, W: Foreig
 ) -> *mut pg_sys::ForeignScan {
     debug2!("---> get_foreign_plan");
     unsafe {
-        let mut state = PgBox::<FdwState<E, W>>::from_pg((*baserel).fdw_private as _);
+        let state = get_scan_state::<E, W>((*baserel).fdw_private);
 
         // make foreign scan plan
         let scan_clauses = pg_sys::extract_actual_clauses(scan_clauses, false);
@@ -1034,7 +1028,7 @@ pub(super) extern "C-unwind" fn get_foreign_plan<E: Into<ErrorReport>, W: Foreig
 
         // Drop the state struct because its values have been serialized into
         // `fdw_private` and it is no longer needed.
-        drop_fdw_state(state.as_ptr());
+        ScanStateOwner::<E, W>::drop_value((*baserel).fdw_private);
 
         pg_sys::make_foreignscan(
             final_tlist,
@@ -1059,12 +1053,9 @@ pub(super) extern "C-unwind" fn explain_foreign_scan<
 ) {
     debug2!("---> explain_foreign_scan");
     unsafe {
-        let fdw_state = (*node).fdw_state as *mut FdwState<E, W>;
-        if fdw_state.is_null() {
+        let Some(state) = ScanStateOwner::<E, W>::get_mut((*node).fdw_state) else {
             return;
-        }
-
-        let state = PgBox::<FdwState<E, W>>::from_pg(fdw_state);
+        };
 
         let ctx = PgMemoryContexts::For(state.tmp_ctx);
 
@@ -1206,14 +1197,20 @@ pub(super) extern "C-unwind" fn begin_foreign_scan<
         // Rebuild the scan state again from the serialized `FdwScanPrivate` afresh each time
         // `begin_foreign_scan` is called to avoid state struct lifetime issues. The plan phase
         // might have cached the plan, so we create a fresh copy in the scan phase.
-        let foreigntableid = private.foreigntableid;
-        let ctx_name = format!("Wrappers_scan_{}", foreigntableid.to_u32());
-        let tmp_ctx = memctx::create_wrappers_memctx(&ctx_name);
-        let mut state = FdwState::<E, W>::from_scan_private(private, tmp_ctx);
+        //
+        // The memory context and the state are owned by the executor's query context
+        let query_ctx = (*scan_state.ps.state).es_query_cxt;
+        let ctx_name = format!("Wrappers_scan_{}", private.foreigntableid.to_u32());
+        let tmp_ctx = memctx::create_child_memctx(query_ctx, &ctx_name);
+        (*node).fdw_state = ScanStateOwner::new_in(
+            query_ctx,
+            FdwState::<E, W>::from_scan_private(private, tmp_ctx),
+        ) as _;
+        let state = self::get_scan_state::<E, W>((*node).fdw_state);
 
         // assign parameter values to qual
-        assign_parameter_value(node, &mut state);
-        state.param_fingerprint = compute_param_fingerprint(&state);
+        assign_parameter_value(node, state);
+        state.param_fingerprint = compute_param_fingerprint(state);
 
         // begin scan if it is not EXPLAIN statement
         if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as c_int <= 0 {
@@ -1240,9 +1237,6 @@ pub(super) extern "C-unwind" fn begin_foreign_scan<
                 .extend_from_slice(&vec![0.into_datum().unwrap(); natts]);
             state.nulls.extend_from_slice(&vec![true; natts]);
         }
-
-        // This is leaked here but dropped in `end_foreign_scan`
-        (*node).fdw_state = Box::leak(Box::new(state)) as *mut FdwState<E, W> as _;
     }
 }
 
@@ -1256,10 +1250,10 @@ pub(super) extern "C-unwind" fn iterate_foreign_scan<
     // `debug!` macros are quite expensive at the moment, so avoid logging in the inner loop
     // debug2!("---> iterate_foreign_scan");
     unsafe {
-        let mut state = PgBox::<FdwState<E, W>>::from_pg((*node).fdw_state as _);
+        let state = get_scan_state::<E, W>((*node).fdw_state);
 
         // evaluate parameter values
-        assign_parameter_value(node, &mut state);
+        assign_parameter_value(node, state);
 
         // clear slot
         let slot = (*node).ss.ss_ScanTupleSlot;
@@ -1267,15 +1261,7 @@ pub(super) extern "C-unwind" fn iterate_foreign_scan<
 
         state.row.clear();
 
-        let result =
-            utils::call_or_drop_on_unwind(state.as_ptr(), &raw mut (*node).fdw_state, || {
-                state.iter_scan()
-            });
-        if result.is_err() {
-            drop_fdw_state(state.as_ptr());
-            (*node).fdw_state = ptr::null::<FdwState<E, W>>() as _;
-        }
-        if result.report_unwrap().is_some() {
+        if state.iter_scan().report_unwrap().is_some() {
             if state.row.cols.len() != state.tgts.len() {
                 report_error(
                     PgSqlErrorCode::ERRCODE_FDW_INVALID_COLUMN_NUMBER,
@@ -1336,27 +1322,18 @@ pub(super) extern "C-unwind" fn re_scan_foreign_scan<
 ) {
     debug2!("---> re_scan_foreign_scan");
     unsafe {
-        let fdw_state = (*node).fdw_state as *mut FdwState<E, W>;
-        if !fdw_state.is_null() {
-            let mut state = PgBox::<FdwState<E, W>>::from_pg(fdw_state);
-            let result =
-                utils::call_or_drop_on_unwind(state.as_ptr(), &raw mut (*node).fdw_state, || {
-                    assign_parameter_value(node, &mut state);
-                    let next_fingerprint = compute_param_fingerprint(&state);
-                    if next_fingerprint != state.param_fingerprint {
-                        state.param_fingerprint = next_fingerprint;
-                        // end the active scan to release resources before restarting with new params
-                        let _ = state.end_scan();
-                        state.begin_scan()
-                    } else {
-                        state.re_scan()
-                    }
-                });
-            if result.is_err() {
-                drop_fdw_state(state.as_ptr());
-                (*node).fdw_state = ptr::null::<FdwState<E, W>>() as _;
-                result.report_unwrap();
-            }
+        if let Some(state) = ScanStateOwner::<E, W>::get_mut((*node).fdw_state) {
+            assign_parameter_value(node, state);
+            let next_fingerprint = compute_param_fingerprint(state);
+            let result = if next_fingerprint != state.param_fingerprint {
+                state.param_fingerprint = next_fingerprint;
+                // end the active scan to release resources before restarting with new params
+                let _ = state.end_scan();
+                state.begin_scan()
+            } else {
+                state.re_scan()
+            };
+            result.report_unwrap();
         }
     }
 }
@@ -1367,21 +1344,15 @@ pub(super) extern "C-unwind" fn end_foreign_scan<E: Into<ErrorReport>, W: Foreig
 ) {
     debug2!("---> end_foreign_scan");
     unsafe {
-        let fdw_state = (*node).fdw_state as *mut FdwState<E, W>;
-        if fdw_state.is_null() {
+        let Some(state) = ScanStateOwner::<E, W>::get_mut((*node).fdw_state) else {
             return;
-        }
+        };
+        let result = state.end_scan();
 
-        // the scan state is actually not allocated by PG, but we use 'from_pg()'
-        // here just to tell PgBox don't free the state, instead we will handle
-        // drop the state by ourselves
-        let mut state = PgBox::<FdwState<E, W>>::from_pg(fdw_state);
-        let result =
-            utils::call_or_drop_on_unwind(state.as_ptr(), &raw mut (*node).fdw_state, || {
-                state.end_scan()
-            });
-        drop_fdw_state(state.as_ptr());
-        (*node).fdw_state = ptr::null::<FdwState<E, W>>() as _;
+        // Explicitly drop the state to not wait for the cleanup during
+        // memory context deletion.
+        ScanStateOwner::<E, W>::drop_value((*node).fdw_state);
+        (*node).fdw_state = ptr::null_mut();
 
         result.report_unwrap();
     }

@@ -513,4 +513,162 @@ mod tests {
             }
         });
     }
+
+    // =================================================================================
+    // Regression test: the FDW instance must be dropped even when a query is cancelled
+    // =================================================================================
+
+    // Number of live instances of `StateLeakTestFdw`
+    static LIVE_INSTANCES: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    #[wrappers_fdw(
+        version = "0.1.0",
+        author = "Supabase",
+        website = "https://github.com/supabase/wrappers",
+        error_type = "StateLeakTestFdwError"
+    )]
+    struct StateLeakTestFdw {
+        row_idx: i64,
+        tgt_cols: Vec<Column>,
+    }
+
+    enum StateLeakTestFdwError {}
+
+    impl From<StateLeakTestFdwError> for ErrorReport {
+        fn from(_value: StateLeakTestFdwError) -> Self {
+            ErrorReport::new(PgSqlErrorCode::ERRCODE_FDW_ERROR, "", "")
+        }
+    }
+
+    impl Drop for StateLeakTestFdw {
+        fn drop(&mut self) {
+            LIVE_INSTANCES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl ForeignDataWrapper<StateLeakTestFdwError> for StateLeakTestFdw {
+        fn new(_server: ForeignServer) -> Result<Self, StateLeakTestFdwError> {
+            LIVE_INSTANCES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Self {
+                row_idx: 0,
+                tgt_cols: Vec::new(),
+            })
+        }
+
+        fn begin_scan(
+            &mut self,
+            _quals: &[Qual],
+            columns: &[Column],
+            _sorts: &[Sort],
+            _limit: &Option<Limit>,
+            _options: &HashMap<String, String>,
+        ) -> Result<(), StateLeakTestFdwError> {
+            self.row_idx = 0;
+            self.tgt_cols = columns.to_vec();
+            Ok(())
+        }
+
+        // returns rows with id 0, 1, 2
+        fn iter_scan(&mut self, row: &mut Row) -> Result<Option<()>, StateLeakTestFdwError> {
+            if self.row_idx > 2 {
+                return Ok(None);
+            }
+            for col in &self.tgt_cols {
+                if col.name == "id" {
+                    row.push("id", Some(Cell::I64(self.row_idx)));
+                }
+            }
+            self.row_idx += 1;
+            Ok(Some(()))
+        }
+
+        fn end_scan(&mut self) -> Result<(), StateLeakTestFdwError> {
+            Ok(())
+        }
+
+        fn insert(&mut self, _row: &Row) -> Result<(), StateLeakTestFdwError> {
+            Ok(())
+        }
+    }
+
+    fn live_instances() -> isize {
+        LIVE_INSTANCES.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[pg_test]
+    fn fdw_instance_is_dropped_when_query_fails_outside_fdw_callbacks() {
+        Spi::connect_mut(|c| {
+            c.update(
+                r#"create foreign data wrapper state_leak_test_wrapper
+                   handler state_leak_test_fdw_handler validator state_leak_test_fdw_validator"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update(
+                r#"create server state_leak_test_server foreign data wrapper state_leak_test_wrapper"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update(
+                r#"create foreign table state_leak_test_table (id bigint)
+                   server state_leak_test_server options (rowid_column 'id')"#,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            // A completed scan drops its instance in `end_foreign_scan`.
+            let count = c
+                .select("select count(*) from state_leak_test_table", None, &[])
+                .unwrap()
+                .first()
+                .get_one::<i64>()
+                .unwrap();
+            assert_eq!(count, Some(3));
+            assert_eq!(live_instances(), 0, "completed scan leaked its instance");
+
+            // The division by zero is raised while projecting the first row, in
+            // the executor rather than in an FDW callback, while the scan is
+            // still active. The exception block rolls back the subtransaction,
+            // so Postgres never calls `end_foreign_scan`.
+            c.update(
+                r#"do $$
+                   begin
+                       perform 1 / id from state_leak_test_table;
+                   exception when division_by_zero then null;
+                   end
+                   $$"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                live_instances(),
+                0,
+                "scan aborted outside FDW callbacks leaked its instance"
+            );
+
+            // Same for a modify: the first row is inserted, then the division
+            // by zero for the second row is raised outside `exec_foreign_insert`,
+            // so Postgres never calls `end_foreign_modify`.
+            c.update(
+                r#"do $$
+                   begin
+                       insert into state_leak_test_table (id) values (1), (1 / 0);
+                   exception when division_by_zero then null;
+                   end
+                   $$"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                live_instances(),
+                0,
+                "modify aborted outside FDW callbacks leaked its instance"
+            );
+        });
+    }
 }
