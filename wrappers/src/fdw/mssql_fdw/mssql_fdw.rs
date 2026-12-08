@@ -138,7 +138,7 @@ impl CellFormatter for MssqlCellFormatter {
     error_type = "MssqlFdwError"
 )]
 pub(crate) struct MssqlFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     config: Config,
     table: String,
     tgt_cols: Vec<Column>,

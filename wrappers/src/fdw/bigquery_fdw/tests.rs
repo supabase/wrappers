@@ -598,42 +598,36 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn bigquery_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from bigquery_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn bigquery_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from bigquery_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn bigquery_backend_statement_timeout() {
         let server = setup_unresponsive_server();
         server.assert_statement_timeout("SELECT * from bigquery_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn bigquery_insert_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("INSERT INTO bigquery_table (id) VALUES (1)");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn bigquery_insert_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("INSERT INTO bigquery_table (id) VALUES (1)");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn bigquery_insert_backend_statement_timeout() {
         let server = setup_unresponsive_server();
         server.assert_statement_timeout("INSERT INTO bigquery_table (id) VALUES (1)");

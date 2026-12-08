@@ -238,7 +238,7 @@ impl CellFormatter for MysqlCellFormatter {
     error_type = "MysqlFdwError"
 )]
 pub(crate) struct MysqlFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     pool: Option<Pool>,
     table: String,
     rowid_col: String,

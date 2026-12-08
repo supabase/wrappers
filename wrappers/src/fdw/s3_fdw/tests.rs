@@ -258,7 +258,21 @@ mod tests {
     /// Start an unresponsive server and create a foreign table.
     #[cfg(test)]
     fn setup_unresponsive_server() -> UnresponsiveServer {
-        let server = UnresponsiveServer::start();
+        setup_server(UnresponsiveServer::start())
+    }
+
+    /// Start a server which answers the initial `GetObject` with headers
+    /// only and stalls every following request (Parquet footer/range reads),
+    /// so cancellation is exercised inside the Parquet reader futures.
+    #[cfg(test)]
+    fn setup_staged_parquet_server() -> UnresponsiveServer {
+        setup_server(UnresponsiveServer::start_staged(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nContent-Type: application/octet-stream\r\n\r\n",
+        ))
+    }
+
+    #[cfg(test)]
+    fn setup_server(server: UnresponsiveServer) -> UnresponsiveServer {
         let port = server.port;
 
         server.execute(
@@ -291,27 +305,53 @@ mod tests {
              "#,
         );
 
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE s3_parquet_table (name text)
+                  SERVER s3_server
+                  OPTIONS (
+                    uri 's3://warehouse/test_data.parquet',
+                    format 'parquet'
+                  )
+             "#,
+        );
+
         server
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn s3_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from s3_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn s3_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from s3_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn s3_backend_statement_timeout() {
         let server = setup_unresponsive_server();
         server.assert_statement_timeout("SELECT * from s3_table");
+    }
+
+    #[test]
+    fn s3_parquet_backend_cancellable() {
+        let server = setup_staged_parquet_server();
+        server.assert_cancellable("SELECT * from s3_parquet_table");
+    }
+
+    #[test]
+    fn s3_parquet_backend_terminable() {
+        let server = setup_staged_parquet_server();
+        server.assert_terminable("SELECT * from s3_parquet_table");
+    }
+
+    #[test]
+    fn s3_parquet_backend_statement_timeout() {
+        let server = setup_staged_parquet_server();
+        server.assert_statement_timeout("SELECT * from s3_parquet_table");
     }
 }

@@ -12,7 +12,7 @@ mod tests {
 
     /// Set up a named users-style collection, dropping it first for idempotency.
     /// Each test passes a unique collection name to avoid parallel-run collisions.
-    fn setup_mongo_users(rt: &tokio::runtime::Runtime, coll_name: &str) {
+    fn setup_mongo_users(rt: &supabase_wrappers::runtime::Runtime, coll_name: &str) {
         rt.block_on(async {
             let client = Client::with_uri_str(MONGO_URI).await.unwrap();
             let db = client.database("testdb");
@@ -873,42 +873,36 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn mongodb_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from mongodb_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn mongodb_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from mongodb_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn mongodb_backend_statement_timeout() {
         let server = setup_unresponsive_server();
         server.assert_statement_timeout("SELECT * from mongodb_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn mongodb_insert_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("INSERT INTO mongodb_table (_id) VALUES ('1')");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn mongodb_insert_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("INSERT INTO mongodb_table (_id) VALUES ('1')");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn mongodb_insert_backend_statement_timeout() {
         let server = setup_unresponsive_server();
         server.assert_statement_timeout("INSERT INTO mongodb_table (_id) VALUES ('1')");

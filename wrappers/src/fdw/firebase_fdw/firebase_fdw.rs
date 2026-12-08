@@ -17,7 +17,10 @@ use super::{FirebaseFdwError, FirebaseFdwResult};
 /// Default maximum response size in bytes (10 MB) to prevent DoS via large responses
 const DEFAULT_MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024;
 
-fn get_oauth2_token(sa_key: &str, rt: &Runtime) -> FirebaseFdwResult<AccessToken> {
+fn get_oauth2_token(
+    sa_key: &str,
+    rt: &supabase_wrappers::runtime::Runtime,
+) -> FirebaseFdwResult<AccessToken> {
     let creds = yup_oauth2::parse_service_account_key(sa_key.as_bytes())?;
     let sa = rt.block_on(ServiceAccountAuthenticator::builder(creds).build())?;
     let scopes = &[
@@ -137,7 +140,7 @@ fn resp_to_rows(obj: &str, resp: &JsonValue, tgt_cols: &[Column]) -> FirebaseFdw
     error_type = "FirebaseFdwError"
 )]
 pub(crate) struct FirebaseFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     project_id: String,
     client: Option<ClientWithMiddleware>,
     scan_result: Vec<Row>,

@@ -1481,11 +1481,15 @@ mod tests {
                          HANDLER click_house_fdw_handler VALIDATOR click_house_fdw_validator"#,
         );
 
+        // The driver's default 500ms connection_timeout covers the handshake,
+        // which the unresponsive server never answers, so it would fail the
+        // query before statement_timeout fires. Raise it above the 10s the
+        // harness waits for an interrupt.
         server.execute(&format!(
             r#"CREATE SERVER clickhouse_server
                          FOREIGN DATA WRAPPER clickhouse_wrapper
                          OPTIONS (
-                            conn_string 'tcp://default:default@localhost:{port}/default'
+                            conn_string 'tcp://default:default@localhost:{port}/default?connection_timeout=30s'
                          )"#
         ));
 
@@ -1505,42 +1509,36 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("SELECT * from clickhouse_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("SELECT * from clickhouse_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_backend_statement_timeout() {
         let server = setup_unresponsive_server();
         server.assert_statement_timeout("SELECT * from clickhouse_table");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_insert_backend_cancellable() {
         let server = setup_unresponsive_server();
         server.assert_cancellable("INSERT INTO clickhouse_table (id) VALUES (1)");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_insert_backend_terminable() {
         let server = setup_unresponsive_server();
         server.assert_terminable("INSERT INTO clickhouse_table (id) VALUES (1)");
     }
 
     #[test]
-    #[ignore = "backend gets stuck due to blocking I/O"]
     fn clickhouse_insert_backend_statement_timeout() {
         let server = setup_unresponsive_server();
         server.assert_statement_timeout("INSERT INTO clickhouse_table (id) VALUES (1)");

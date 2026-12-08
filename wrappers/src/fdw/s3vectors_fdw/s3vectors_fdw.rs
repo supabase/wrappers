@@ -2,6 +2,7 @@ use crate::stats;
 use aws_config::BehaviorVersion;
 use aws_sdk_s3vectors::{
     client::Client,
+    config::{Credentials, Region},
     error::SdkError,
     operation::list_vectors::ListVectorsError,
     operation::list_vectors::ListVectorsOutput,
@@ -10,7 +11,6 @@ use aws_sdk_s3vectors::{
 use aws_smithy_async::future::pagination_stream::PaginationStream;
 use pgrx::{datum::JsonB, prelude::*};
 use std::collections::HashMap;
-use std::env;
 
 use supabase_wrappers::prelude::*;
 
@@ -25,7 +25,7 @@ use super::{S3VectorsFdwError, S3VectorsFdwResult};
     error_type = "S3VectorsFdwError"
 )]
 pub(crate) struct S3VectorsFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     client: Client,
     bucket_name: Option<String>,
     index_name: Option<String>,
@@ -254,11 +254,16 @@ impl ForeignDataWrapper<S3VectorsFdwError> for S3VectorsFdw {
         let region = require_option_or("aws_region", &server.options, "us-east-1");
 
         // set AWS environment variables and create shared config from them
-        unsafe {
-            env::set_var("AWS_ACCESS_KEY_ID", creds.0);
-            env::set_var("AWS_SECRET_ACCESS_KEY", creds.1);
-            env::set_var("AWS_REGION", region);
-        }
+        // pass credentials directly instead of mutating process env
+        let mut config_loader = aws_config::defaults(BehaviorVersion::latest())
+            .credentials_provider(Credentials::new(
+                creds.0,
+                creds.1,
+                None,
+                None,
+                "supabase-wrappers",
+            ))
+            .region(Region::new(region.to_string()));
         // set endpoint URL if needed
         if let Some(endpoint_url) = server.options.get("endpoint_url") {
             let endpoint_url = if endpoint_url.ends_with('/') {
@@ -266,13 +271,10 @@ impl ForeignDataWrapper<S3VectorsFdwError> for S3VectorsFdw {
             } else {
                 format!("{endpoint_url}/")
             };
-            unsafe {
-                env::set_var("AWS_ENDPOINT_URL", endpoint_url);
-            }
+            config_loader = config_loader.endpoint_url(endpoint_url);
         }
 
         // load AWS config and create client
-        let config_loader = aws_config::defaults(BehaviorVersion::latest());
         let config = rt.block_on(config_loader.load());
         let client = Client::new(&config);
 
