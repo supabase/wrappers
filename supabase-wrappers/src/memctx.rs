@@ -60,6 +60,13 @@ pub(super) unsafe fn create_wrappers_memctx(name: &str) -> MemoryContext {
 pub(super) unsafe fn delete_wrappers_memctx(ctx: MemoryContext) {
     if !ctx.is_null() {
         unsafe {
+            // A state owned by a local variable is dropped while unwinding from
+            // an error, possibly from inside `PgMemoryContexts::switch_to`,
+            // which doesn't restore the previous context when unwinding. Postgres
+            // doesn't allow deleting the current context, so move to the parent.
+            if pg_sys::CurrentMemoryContext == ctx {
+                pg_sys::CurrentMemoryContext = (*ctx).parent;
+            }
             pg_sys::pfree((*ctx).name as _);
             pg_sys::MemoryContextDelete(ctx)
         }

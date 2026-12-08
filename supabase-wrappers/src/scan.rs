@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem;
-use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
 
 use pgrx::pg_sys::panic::ErrorReport;
@@ -1268,20 +1267,10 @@ pub(super) extern "C-unwind" fn iterate_foreign_scan<
 
         state.row.clear();
 
-        // A query cancel / termination raises an error from inside `iter_scan`
-        // and unwinds past this function, and Postgres never calls
-        // `end_foreign_scan` on abort. Drop the state here so the FDW instance
-        // (connections, buffers, background tasks) is cleaned up, then rethrow.
-        let state_addr = state.as_ptr() as usize;
-        let node_addr = node as usize;
-        let result = PgTryBuilder::new(AssertUnwindSafe(|| state.iter_scan()))
-            .catch_others(|e| {
-                drop_fdw_state(state_addr as *mut FdwState<E, W>);
-                (*(node_addr as *mut pg_sys::ForeignScanState)).fdw_state =
-                    ptr::null::<FdwState<E, W>>() as _;
-                e.rethrow()
-            })
-            .execute();
+        let result =
+            utils::call_or_drop_on_unwind(state.as_ptr(), &raw mut (*node).fdw_state, || {
+                state.iter_scan()
+            });
         if result.is_err() {
             drop_fdw_state(state.as_ptr());
             (*node).fdw_state = ptr::null::<FdwState<E, W>>() as _;
@@ -1350,16 +1339,19 @@ pub(super) extern "C-unwind" fn re_scan_foreign_scan<
         let fdw_state = (*node).fdw_state as *mut FdwState<E, W>;
         if !fdw_state.is_null() {
             let mut state = PgBox::<FdwState<E, W>>::from_pg(fdw_state);
-            assign_parameter_value(node, &mut state);
-            let next_fingerprint = compute_param_fingerprint(&state);
-            let result = if next_fingerprint != state.param_fingerprint {
-                state.param_fingerprint = next_fingerprint;
-                // end the active scan to release resources before restarting with new params
-                let _ = state.end_scan();
-                state.begin_scan()
-            } else {
-                state.re_scan()
-            };
+            let result =
+                utils::call_or_drop_on_unwind(state.as_ptr(), &raw mut (*node).fdw_state, || {
+                    assign_parameter_value(node, &mut state);
+                    let next_fingerprint = compute_param_fingerprint(&state);
+                    if next_fingerprint != state.param_fingerprint {
+                        state.param_fingerprint = next_fingerprint;
+                        // end the active scan to release resources before restarting with new params
+                        let _ = state.end_scan();
+                        state.begin_scan()
+                    } else {
+                        state.re_scan()
+                    }
+                });
             if result.is_err() {
                 drop_fdw_state(state.as_ptr());
                 (*node).fdw_state = ptr::null::<FdwState<E, W>>() as _;
@@ -1384,7 +1376,10 @@ pub(super) extern "C-unwind" fn end_foreign_scan<E: Into<ErrorReport>, W: Foreig
         // here just to tell PgBox don't free the state, instead we will handle
         // drop the state by ourselves
         let mut state = PgBox::<FdwState<E, W>>::from_pg(fdw_state);
-        let result = state.end_scan();
+        let result =
+            utils::call_or_drop_on_unwind(state.as_ptr(), &raw mut (*node).fdw_state, || {
+                state.end_scan()
+            });
         drop_fdw_state(state.as_ptr());
         (*node).fdw_state = ptr::null::<FdwState<E, W>>() as _;
 

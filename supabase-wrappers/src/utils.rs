@@ -402,6 +402,42 @@ pub fn get_vault_secret_by_name(secret_name: &str) -> Option<String> {
     }
 }
 
+/// Runs `f`, a call into the FDW on the scan or modify state `fdw_state`, and
+/// cleans up if an error unwinds out of it.
+///
+/// On a query cancel or termination, Postgres raises an error from inside the
+/// FDW call and aborts the transaction without calling `end_foreign_scan` or
+/// `end_foreign_modify`. The state lives on the Rust heap, so nothing else would
+/// free it and the FDW instance (connections, runtime, background tasks) would
+/// leak. This drops the state, nulls `state_slot` (the executor node's
+/// `fdw_state` or `ri_FdwState`, which points at it) and rethrows the error.
+///
+/// Errors returned by `f` as `Err` are not handled here: the caller still
+/// reports them.
+pub(super) unsafe fn call_or_drop_on_unwind<T, R>(
+    fdw_state: *mut T,
+    state_slot: *mut *mut c_void,
+    f: impl FnMut() -> R,
+) -> R {
+    // Raw pointers aren't `UnwindSafe`, so carry them as addresses.
+    let state_addr = fdw_state as usize;
+    let slot_addr = state_slot as usize;
+    let prev_ctx_addr = unsafe { pg_sys::CurrentMemoryContext } as usize;
+
+    PgTryBuilder::new(std::panic::AssertUnwindSafe(f))
+        .catch_others(|e| unsafe {
+            // `PgMemoryContexts::switch_to` doesn't restore the memory context
+            // when unwinding, so `f` may have left the state's `tmp_ctx` current.
+            // Restore the previous one first, as dropping the state deletes
+            // `tmp_ctx` and Postgres doesn't allow deleting the current context.
+            pg_sys::CurrentMemoryContext = prev_ctx_addr as pg_sys::MemoryContext;
+            drop(Box::from_raw(state_addr as *mut T));
+            *(slot_addr as *mut *mut c_void) = ptr::null_mut();
+            e.rethrow()
+        })
+        .execute()
+}
+
 pub(super) unsafe fn tuple_table_slot_to_row(slot: *mut pg_sys::TupleTableSlot) -> Row {
     let tup_desc = unsafe { PgTupleDesc::from_pg_copy((*slot).tts_tupleDescriptor) };
 
