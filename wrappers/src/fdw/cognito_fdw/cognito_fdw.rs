@@ -1,7 +1,7 @@
-use std::env;
-use std::sync::Arc;
-
-use aws_sdk_cognitoidentityprovider::{Client, config::BehaviorVersion};
+use aws_sdk_cognitoidentityprovider::{
+    Client,
+    config::{BehaviorVersion, Credentials, Region},
+};
 
 use crate::stats;
 use pgrx::pg_sys;
@@ -18,7 +18,7 @@ use super::{CognitoFdwError, CognitoFdwResult};
     error_type = "CognitoFdwError"
 )]
 pub(crate) struct CognitoFdw {
-    rt: Arc<Runtime>,
+    rt: supabase_wrappers::runtime::Runtime,
     client: aws_sdk_cognitoidentityprovider::Client,
     user_pool_id: String,
     rows_iterator: Option<RowsIterator>,
@@ -49,12 +49,18 @@ impl ForeignDataWrapper<CognitoFdwError> for CognitoFdw {
 
         let rt = create_async_runtime()?;
         let client = rt.block_on(async {
-            unsafe {
-                env::set_var("AWS_ACCESS_KEY_ID", aws_access_key_id);
-                env::set_var("AWS_SECRET_ACCESS_KEY", aws_secret_access_key);
-                env::set_var("AWS_REGION", aws_region);
-            }
-            let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
+            // pass credentials directly instead of mutating process env
+            let config = aws_config::defaults(BehaviorVersion::latest())
+                .credentials_provider(Credentials::new(
+                    aws_access_key_id,
+                    aws_secret_access_key,
+                    None,
+                    None,
+                    "supabase-wrappers",
+                ))
+                .region(Region::new(aws_region))
+                .load()
+                .await;
 
             let mut builder = config.to_builder();
             if let Some(endpoint_url) = server.options.get("endpoint_url")
@@ -70,7 +76,7 @@ impl ForeignDataWrapper<CognitoFdwError> for CognitoFdw {
         stats::inc_stats(Self::FDW_NAME, stats::Metric::CreateTimes, 1);
 
         Ok(Self {
-            rt: Arc::new(rt),
+            rt,
             client,
             user_pool_id,
             rows_iterator: None,
@@ -86,7 +92,7 @@ impl ForeignDataWrapper<CognitoFdwError> for CognitoFdw {
         _options: &HashMap<String, String>,
     ) -> CognitoFdwResult<()> {
         self.rows_iterator = Some(RowsIterator::new(
-            self.rt.clone(),
+            self.rt,
             columns.to_vec(),
             self.user_pool_id.clone(),
             self.client.clone(),

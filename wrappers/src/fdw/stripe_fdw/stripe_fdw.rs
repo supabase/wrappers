@@ -674,7 +674,7 @@ fn inc_stats_request_cnt(stats_metadata: &mut JsonB) -> StripeFdwResult<()> {
     error_type = "StripeFdwError"
 )]
 pub(crate) struct StripeFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     base_url: Url,
     client: Option<ClientWithMiddleware>,
     scan_result: Option<Vec<Row>>,

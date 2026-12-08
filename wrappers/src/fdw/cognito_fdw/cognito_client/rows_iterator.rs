@@ -1,15 +1,15 @@
 #![allow(clippy::result_large_err)]
 use aws_sdk_cognitoidentityprovider::Client;
 use std::collections::VecDeque;
-use std::sync::Arc;
 
-use supabase_wrappers::prelude::{Column, Row, Runtime};
+use supabase_wrappers::prelude::{Column, Row};
+use supabase_wrappers::runtime::Runtime;
 
 use super::super::CognitoFdwResult;
 use super::row::IntoRow;
 
 pub(in super::super) struct RowsIterator {
-    rt: Arc<Runtime>,
+    rt: Runtime,
     cognito_client: Client,
     columns: Vec<Column>,
     rows: VecDeque<Row>,
@@ -20,7 +20,7 @@ pub(in super::super) struct RowsIterator {
 
 impl RowsIterator {
     pub(in super::super) fn new(
-        rt: Arc<Runtime>,
+        rt: Runtime,
         columns: Vec<Column>,
         user_pool_id: String,
         cognito_client: Client,

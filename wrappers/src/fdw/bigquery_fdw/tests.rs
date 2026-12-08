@@ -4,6 +4,9 @@ mod tests {
     use pgrx::pg_test;
     use pgrx::prelude::*;
 
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
+
     #[pg_test]
     fn bigquery_smoketest() {
         Spi::connect_mut(|c| {
@@ -520,5 +523,113 @@ mod tests {
                 "SELECT id + 1 AS g, COUNT(*) FROM agg_test GROUP BY id + 1"
             );
         });
+    }
+
+    #[pg_test]
+    fn bigquery_sanitize_input() {
+        use crate::fdw::bigquery_fdw::bigquery_fdw::BigQueryCellFormatter;
+        use pgrx::JsonB;
+        use serde_json::json;
+        use supabase_wrappers::prelude::{Cell, CellFormatter};
+
+        let mut fmt = BigQueryCellFormatter;
+
+        // quote is escaped with a backslash
+        assert_eq!(fmt.fmt_cell(&Cell::String("a'b".into())), r"'a\'b'");
+
+        // backslash is escaped first, so it cannot consume the closing quote
+        assert_eq!(fmt.fmt_cell(&Cell::String(r"abc\".into())), r"'abc\\'");
+        assert_eq!(fmt.fmt_cell(&Cell::String(r"a\'b".into())), r"'a\\\'b'");
+
+        // every array element is quoted and escaped, NULL stays NULL
+        assert_eq!(
+            fmt.fmt_cell(&Cell::StringArray(vec![
+                Some("a".into()),
+                None,
+                Some("b'c".into())
+            ])),
+            r#"['a',null,'b\'c']"#
+        );
+
+        // raw newlines are not allowed in BigQuery quoted literals
+        assert_eq!(fmt.fmt_cell(&Cell::String("a\nb\rc".into())), r"'a\nb\rc'");
+
+        // JSON text is escaped inside parse_json()
+        assert_eq!(
+            fmt.fmt_cell(&Cell::Json(JsonB(json!({"k": "O'B"})))),
+            r#"parse_json('{"k":"O\'B"}')"#
+        );
+    }
+
+    /// Start an unrespnsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER bigquery_wrapper
+                         HANDLER big_query_fdw_handler VALIDATOR big_query_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER bigquery_server
+                         FOREIGN DATA WRAPPER bigquery_wrapper
+                         OPTIONS (
+                            project_id 'test_project',
+                            dataset_id 'test_dataset',
+                            api_endpoint 'http://localhost:{port}',
+                            mock_auth 'true'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE bigquery_table (id bigint)
+                  SERVER bigquery_server
+                  OPTIONS (
+                    table 'test_table',
+                    rowid_column 'id'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn bigquery_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from bigquery_table");
+    }
+
+    #[test]
+    fn bigquery_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from bigquery_table");
+    }
+
+    #[test]
+    fn bigquery_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from bigquery_table");
+    }
+
+    #[test]
+    fn bigquery_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO bigquery_table (id) VALUES (1)");
+    }
+
+    #[test]
+    fn bigquery_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO bigquery_table (id) VALUES (1)");
+    }
+
+    #[test]
+    fn bigquery_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("INSERT INTO bigquery_table (id) VALUES (1)");
     }
 }

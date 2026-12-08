@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::pg_test;
     use pgrx::prelude::*;
     use supabase_wrappers::prelude::create_async_runtime;
@@ -540,5 +542,78 @@ mod tests {
                 "SELECT id + 1 AS g, COUNT(*) FROM agg_test GROUP BY id + 1"
             );
         });
+    }
+
+    #[pg_test]
+    fn mssql_sanitize_input() {
+        use crate::fdw::mssql_fdw::mssql_fdw::MssqlCellFormatter;
+        use supabase_wrappers::prelude::{Cell, CellFormatter};
+
+        let mut fmt = MssqlCellFormatter;
+
+        // quote is escaped by doubling it
+        assert_eq!(fmt.fmt_cell(&Cell::String("a'b".into())), "'a''b'");
+
+        // backslash is not an escape character, so it is kept as is
+        assert_eq!(fmt.fmt_cell(&Cell::String(r"abc\".into())), r"'abc\'");
+        assert_eq!(fmt.fmt_cell(&Cell::String(r"a\'b".into())), r"'a\''b'");
+
+        // every array element is quoted and escaped, NULL stays NULL
+        assert_eq!(
+            fmt.fmt_cell(&Cell::StringArray(vec![
+                Some("a".into()),
+                None,
+                Some("b]'c".into())
+            ])),
+            "('a',null,'b]''c')"
+        );
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER mssql_wrapper
+                         HANDLER mssql_fdw_handler VALIDATOR mssql_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+                        r#"CREATE SERVER mssql_server
+                         FOREIGN DATA WRAPPER mssql_wrapper
+                         OPTIONS (
+                           conn_string 'Server=127.0.0.1,{port};User=sa;Password=Password1234_56;Database=master;IntegratedSecurity=false;TrustServerCertificate=true;encrypt=DANGER_PLAINTEXT;ApplicationName=wrappers'
+                         )"#
+                    ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE mssql_table (id bigint)
+                  SERVER mssql_server
+                  OPTIONS (table 'users')
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn mssql_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from mssql_table");
+    }
+
+    #[test]
+    fn mssql_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from mssql_table");
+    }
+
+    #[test]
+    fn mssql_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from mssql_table");
     }
 }

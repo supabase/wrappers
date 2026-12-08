@@ -10,6 +10,9 @@ mod tests {
     };
     use supabase_wrappers::prelude::create_async_runtime;
 
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
+
     #[pg_test]
     fn clickhouse_smoketest() {
         Spi::connect_mut(|c| {
@@ -1440,5 +1443,104 @@ mod tests {
             assert!((s - 70.0).abs() < 1e-9, "expected 70.0, got {s}");
             assert_pushed_down!(c, "SELECT SUM(amt) FROM sub_param WHERE filter_id = 2");
         });
+    }
+
+    #[pg_test]
+    fn clickhouse_sanitize_input() {
+        use crate::fdw::clickhouse_fdw::clickhouse_fdw::ClickHouseCellFormatter;
+        use supabase_wrappers::prelude::{Cell, CellFormatter};
+
+        let mut fmt = ClickHouseCellFormatter;
+
+        // quote is escaped with a backslash
+        assert_eq!(fmt.fmt_cell(&Cell::String("a'b".into())), r"'a\'b'");
+
+        // backslash is escaped first, so it cannot consume the closing quote
+        assert_eq!(fmt.fmt_cell(&Cell::String(r"abc\".into())), r"'abc\\'");
+        assert_eq!(fmt.fmt_cell(&Cell::String(r"a\'b".into())), r"'a\\\'b'");
+
+        // every array element is quoted and escaped, NULL stays NULL
+        assert_eq!(
+            fmt.fmt_cell(&Cell::StringArray(vec![
+                Some("a".into()),
+                None,
+                Some("b'c".into())
+            ])),
+            r#"['a',null,'b\'c']"#
+        );
+    }
+
+    /// Start an unrespnsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER clickhouse_wrapper
+                         HANDLER click_house_fdw_handler VALIDATOR click_house_fdw_validator"#,
+        );
+
+        // The driver's default 500ms connection_timeout covers the handshake,
+        // which the unresponsive server never answers, so it would fail the
+        // query before statement_timeout fires. Raise it above the 10s the
+        // harness waits for an interrupt.
+        server.execute(&format!(
+            r#"CREATE SERVER clickhouse_server
+                         FOREIGN DATA WRAPPER clickhouse_wrapper
+                         OPTIONS (
+                            conn_string 'tcp://default:default@localhost:{port}/default?connection_timeout=30s'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE clickhouse_table (id bigint)
+                  SERVER clickhouse_server
+                  OPTIONS (
+                    table 'test_table',
+                    rowid_column 'id',
+                    stream_buffer_size '512'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn clickhouse_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from clickhouse_table");
+    }
+
+    #[test]
+    fn clickhouse_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from clickhouse_table");
+    }
+
+    #[test]
+    fn clickhouse_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from clickhouse_table");
+    }
+
+    #[test]
+    fn clickhouse_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO clickhouse_table (id) VALUES (1)");
+    }
+
+    #[test]
+    fn clickhouse_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO clickhouse_table (id) VALUES (1)");
+    }
+
+    #[test]
+    fn clickhouse_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("INSERT INTO clickhouse_table (id) VALUES (1)");
     }
 }

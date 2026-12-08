@@ -37,7 +37,7 @@ fn create_client(api_key: &str) -> Result<ClientWithMiddleware, AirtableFdwError
     error_type = "AirtableFdwError"
 )]
 pub(crate) struct AirtableFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     client: Option<ClientWithMiddleware>,
     base_url: String,
     scan_result: Option<Vec<Row>>,

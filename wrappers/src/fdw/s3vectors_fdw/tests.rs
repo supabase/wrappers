@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
 
     #[pg_test]
@@ -80,5 +82,88 @@ mod tests {
             )
             .unwrap();
         });
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER s3_vectors_wrapper
+                         HANDLER s3_vectors_fdw_handler VALIDATOR s3_vectors_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER s3_vectors_server
+                         FOREIGN DATA WRAPPER s3_vectors_wrapper
+                         OPTIONS (
+                           aws_access_key_id 'test',
+                           aws_secret_access_key 'test',
+                           endpoint_url 'http://127.0.0.1:{port}',
+                           batch_size '200'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE s3_vectors_table (
+                    key text not null,
+                    data s3vec not null,
+                    metadata jsonb
+                  )
+                  SERVER s3_vectors_server
+                  OPTIONS (
+                    bucket_name 'my-vector-bucket',
+                    index_name 'my-vector-index',
+                    rowid_column 'key'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn s3vectors_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from s3_vectors_table");
+    }
+
+    #[test]
+    fn s3vectors_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from s3_vectors_table");
+    }
+
+    #[test]
+    fn s3vectors_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from s3_vectors_table");
+    }
+
+    #[test]
+    fn s3vectors_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable(
+            "INSERT INTO s3_vectors_table (key, data) VALUES ('k', '[1.0, 2.0, 1.0]')",
+        );
+    }
+
+    #[test]
+    fn s3vectors_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable(
+            "INSERT INTO s3_vectors_table (key, data) VALUES ('k', '[1.0, 2.0, 1.0]')",
+        );
+    }
+
+    #[test]
+    fn s3vectors_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout(
+            "INSERT INTO s3_vectors_table (key, data) VALUES ('k', '[1.0, 2.0, 1.0]')",
+        );
     }
 }

@@ -2,6 +2,8 @@
 #[pgrx::pg_schema]
 mod tests {
     use crate::fdw::auth0_fdw::auth0_client::row::Auth0User;
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::pg_test;
     use pgrx::prelude::*;
 
@@ -122,5 +124,56 @@ mod tests {
             assert_eq!(results.len(), 1);
             assert_eq!(results[0], expected_data);
         })
+    }
+
+    /// Start an unrespnsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER auth0_wrapper
+                         HANDLER auth0_fdw_handler VALIDATOR auth0_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER auth0_server
+                         FOREIGN DATA WRAPPER auth0_wrapper
+                         OPTIONS (
+                            url 'http://127.0.0.1:{port}',
+                            api_key 'apiKey'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE auth0_table (user_id text)
+                  SERVER auth0_server
+                  OPTIONS (
+                    object 'users'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn auth0_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from auth0_table");
+    }
+
+    #[test]
+    fn auth0_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from auth0_table");
+    }
+
+    #[test]
+    fn auth0_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from auth0_table");
     }
 }

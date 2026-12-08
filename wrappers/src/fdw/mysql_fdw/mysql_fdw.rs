@@ -2,7 +2,8 @@ use crate::stats;
 use chrono::{NaiveDate, NaiveDateTime};
 use futures_util::stream::StreamExt;
 use mysql_async::{
-    Conn, Error as MySqlError, Pool, ResultSetStream, Row as MySqlRow, TextProtocol, prelude::*,
+    Conn, Error as MySqlError, Opts, OptsBuilder, Pool, ResultSetStream, Row as MySqlRow,
+    TextProtocol, prelude::*,
 };
 use pgrx::{PgBuiltInOids, PgOid, pg_sys, prelude::to_timestamp};
 use std::collections::{HashMap, HashSet};
@@ -199,18 +200,31 @@ fn deparse_qual(qual: &Qual, fmt: &mut MysqlCellFormatter) -> String {
     }
 }
 
-struct MysqlCellFormatter;
+pub(crate) struct MysqlCellFormatter;
 
 impl CellFormatter for MysqlCellFormatter {
+    fn sanitize(&self, s: &str) -> String {
+        s.replace('\\', "\\\\").replace('\'', "''")
+    }
     fn fmt_cell(&mut self, cell: &Cell) -> String {
         match cell {
             Cell::Bool(v) => format!("{}", *v as u8),
             Cell::String(v) => {
-                format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'"))
+                format!("'{}'", self.sanitize(v))
             }
             Cell::Json(v) => {
-                let s = v.0.to_string();
-                format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+                format!("'{}'", self.sanitize(&v.0.to_string()))
+            }
+            Cell::StringArray(v) => {
+                let res = v
+                    .iter()
+                    .map(|e| match e {
+                        Some(val) => format!("'{}'", self.sanitize(val)),
+                        None => "null".to_owned(),
+                    })
+                    .collect::<Vec<String>>()
+                    .join(",");
+                format!("[{res}]")
             }
             _ => format!("{cell}"),
         }
@@ -224,7 +238,7 @@ impl CellFormatter for MysqlCellFormatter {
     error_type = "MysqlFdwError"
 )]
 pub(crate) struct MysqlFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     pool: Option<Pool>,
     table: String,
     rowid_col: String,
@@ -408,7 +422,12 @@ impl ForeignDataWrapper<MysqlFdwError> for MysqlFdw {
             }
         };
 
-        let pool = Pool::new(conn_str.as_str());
+        // without this, values with `\` don't match on servers with NO_BACKSLASH_ESCAPES
+        let opts = OptsBuilder::from_opts(Opts::from_url(&conn_str).map_err(MySqlError::from)?)
+            .setup(vec![
+                "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')",
+            ]);
+        let pool = Pool::new(opts);
 
         stats::inc_stats(Self::FDW_NAME, stats::Metric::CreateTimes, 1);
 
@@ -613,7 +632,7 @@ impl ForeignDataWrapper<MysqlFdwError> for MysqlFdw {
             require_option_or("strict", &stmt.options, "false").eq_ignore_ascii_case("true");
 
         // remote_schema is the MySQL database (schema) name
-        let db = stmt.remote_schema.replace('\'', "\\'");
+        let db = MysqlCellFormatter.sanitize(&stmt.remote_schema);
 
         let sql = format!(
             r#"

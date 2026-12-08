@@ -6,7 +6,6 @@ use http::Uri;
 use pgrx::pg_sys;
 use serde_json::{self, Value as JsonValue};
 use std::collections::{HashMap, VecDeque};
-use std::env;
 use std::io::Cursor;
 use std::pin::Pin;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
@@ -31,7 +30,7 @@ enum Parser {
     error_type = "S3FdwError"
 )]
 pub(crate) struct S3Fdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     client: Option<s3::Client>,
     rdr: Option<BufReader<Pin<Box<dyn AsyncRead>>>>,
     parser: Parser,
@@ -115,10 +114,7 @@ impl S3Fdw {
 
 impl ForeignDataWrapper<S3FdwError> for S3Fdw {
     fn new(server: ForeignServer) -> S3FdwResult<Self> {
-        // cannot use create_async_runtime() as the runtime needs to be created
-        // for multiple threads
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(CreateRuntimeError::FailedToCreateAsyncRuntime)?;
+        let rt = create_async_runtime()?;
         let mut ret = S3Fdw {
             rt,
             client: None,
@@ -159,12 +155,16 @@ impl ForeignDataWrapper<S3FdwError> for S3Fdw {
         let region = require_option_or("aws_region", &server.options, "us-east-1");
 
         // set AWS environment variables and create shared config from them
-        unsafe {
-            env::set_var("AWS_ACCESS_KEY_ID", creds.0);
-            env::set_var("AWS_SECRET_ACCESS_KEY", creds.1);
-            env::set_var("AWS_REGION", region);
-        }
-        let mut config_loader = aws_config::defaults(BehaviorVersion::latest());
+        // pass credentials directly instead of mutating process env
+        let mut config_loader = aws_config::defaults(BehaviorVersion::latest())
+            .credentials_provider(s3::config::Credentials::new(
+                creds.0,
+                creds.1,
+                None,
+                None,
+                "supabase-wrappers",
+            ))
+            .region(s3::config::Region::new(region.to_string()));
 
         // endpoint_url not supported as env var in rust https://github.com/awslabs/aws-sdk-rust/issues/932
         if let Some(endpoint_url) = server.options.get("endpoint_url") {

@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::pg_test;
     use pgrx::prelude::*;
 
@@ -939,5 +941,74 @@ mod tests {
                 ]
             );
         });
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER dynamodb_wrapper
+                         HANDLER dynamo_db_fdw_handler VALIDATOR dynamo_db_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER dynamodb_server
+                         FOREIGN DATA WRAPPER dynamodb_wrapper
+                         OPTIONS (
+                            aws_access_key_id 'test',
+                            aws_secret_access_key 'test',
+                            region 'us-east-1',
+                            endpoint_url 'http://127.0.0.1:{port}'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE dynamodb_table (id text)
+                  SERVER dynamodb_server
+                  OPTIONS (table 'wrappers_test_users', rowid_column 'id')
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn dynamodb_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from dynamodb_table");
+    }
+
+    #[test]
+    fn dynamodb_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from dynamodb_table");
+    }
+
+    #[test]
+    fn dynamodb_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from dynamodb_table");
+    }
+
+    #[test]
+    fn dynamodb_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO dynamodb_table (id) VALUES ('1')");
+    }
+
+    #[test]
+    fn dynamodb_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO dynamodb_table (id) VALUES ('1')");
+    }
+
+    #[test]
+    fn dynamodb_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("INSERT INTO dynamodb_table (id) VALUES ('1')");
     }
 }

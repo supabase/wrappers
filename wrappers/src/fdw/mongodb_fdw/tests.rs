@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use bson::{Document, doc};
     use mongodb::Client;
     use pgrx::prelude::*;
@@ -10,7 +12,7 @@ mod tests {
 
     /// Set up a named users-style collection, dropping it first for idempotency.
     /// Each test passes a unique collection name to avoid parallel-run collisions.
-    fn setup_mongo_users(rt: &tokio::runtime::Runtime, coll_name: &str) {
+    fn setup_mongo_users(rt: &supabase_wrappers::runtime::Runtime, coll_name: &str) {
         rt.block_on(async {
             let client = Client::with_uri_str(MONGO_URI).await.unwrap();
             let db = client.database("testdb");
@@ -838,5 +840,71 @@ mod tests {
                 .unwrap();
             assert_eq!(label.as_deref(), Some("alpha"));
         });
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER mongodb_wrapper
+                         HANDLER mongodb_fdw_handler VALIDATOR mongodb_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER mongodb_server
+                         FOREIGN DATA WRAPPER mongodb_wrapper
+                         OPTIONS (
+                            conn_string 'mongodb://127.0.0.1:{port}'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE mongodb_table (_id text)
+                  SERVER mongodb_server
+                  OPTIONS (database 'testdb', collection 'test_table', rowid_column '_id')
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn mongodb_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from mongodb_table");
+    }
+
+    #[test]
+    fn mongodb_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from mongodb_table");
+    }
+
+    #[test]
+    fn mongodb_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from mongodb_table");
+    }
+
+    #[test]
+    fn mongodb_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO mongodb_table (_id) VALUES ('1')");
+    }
+
+    #[test]
+    fn mongodb_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO mongodb_table (_id) VALUES ('1')");
+    }
+
+    #[test]
+    fn mongodb_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("INSERT INTO mongodb_table (_id) VALUES ('1')");
     }
 }

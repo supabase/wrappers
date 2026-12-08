@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
 
     #[pg_test]
@@ -89,5 +91,56 @@ mod tests {
 
             assert_eq!(results, vec!["84e1ed2a-3627-4d70-b311-c0e7c0bed313"]);
         });
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER logflare_wrapper
+                         HANDLER logflare_fdw_handler VALIDATOR logflare_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER logflare_server
+                         FOREIGN DATA WRAPPER logflare_wrapper
+                         OPTIONS (
+                            api_url 'http://127.0.0.1:{port}/v1/endpoint',
+                            api_key 'apiKey'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE logflare_table (id text)
+                  SERVER logflare_server
+                  OPTIONS (
+                    endpoint '3d48cbfe-5d65-494f-be06-910479aed6c1'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn logflare_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from logflare_table");
+    }
+
+    #[test]
+    fn logflare_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from logflare_table");
+    }
+
+    #[test]
+    fn logflare_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from logflare_table");
     }
 }
