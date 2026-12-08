@@ -234,7 +234,7 @@ impl ForeignDataWrapper<DuckdbFdwError> for DuckdbFdw {
         Ok(DuckdbFdw {
             svr_type,
             svr_opts: server.options.clone(),
-            rt: create_interruptible_runtime()?,
+            rt: create_async_runtime()?,
             conn: Arc::new(Mutex::new(conn)),
             interrupt,
             table: String::default(),

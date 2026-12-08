@@ -670,7 +670,7 @@ impl ClickHouseFdw {
 
 impl ForeignDataWrapper<ClickHouseFdwError> for ClickHouseFdw {
     fn new(server: ForeignServer) -> ClickHouseFdwResult<Self> {
-        let rt = create_interruptible_runtime()?;
+        let rt = create_async_runtime()?;
         let conn_str = match server.options.get("conn_string") {
             Some(conn_str) => conn_str.to_owned(),
             None => {

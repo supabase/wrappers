@@ -230,7 +230,7 @@ impl ForeignDataWrapper<LogflareFdwError> for LogflareFdw {
         stats::inc_stats(Self::FDW_NAME, stats::Metric::CreateTimes, 1);
 
         Ok(LogflareFdw {
-            rt: create_interruptible_runtime()?,
+            rt: create_async_runtime()?,
             base_url: Url::parse(&base_url)?,
             client,
             scan_result: Vec::default(),

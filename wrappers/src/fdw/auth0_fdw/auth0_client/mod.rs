@@ -55,7 +55,7 @@ impl Auth0Client {
         page: u64,
         per_page: Option<u64>,
     ) -> Result<ResultPayload, Auth0ClientError> {
-        let rt = create_interruptible_runtime()?;
+        let rt = create_async_runtime()?;
 
         rt.block_on(async {
             let mut url = self.url.clone();

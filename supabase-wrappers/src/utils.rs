@@ -326,7 +326,7 @@ impl From<CreateRuntimeError> for ErrorReport {
 /// `pg_terminate_backend()` still work when the remote side is unresponsive.
 /// See [`crate::runtime`] for details.
 #[inline]
-pub fn create_interruptible_runtime() -> Result<crate::runtime::Runtime, CreateRuntimeError> {
+pub fn create_async_runtime() -> Result<crate::runtime::Runtime, CreateRuntimeError> {
     Ok(crate::runtime::Runtime::new()?)
 }
 

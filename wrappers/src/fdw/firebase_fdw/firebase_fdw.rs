@@ -234,7 +234,7 @@ impl ForeignDataWrapper<FirebaseFdwError> for FirebaseFdw {
             .unwrap_or(DEFAULT_MAX_RESPONSE_SIZE);
 
         let mut ret = Self {
-            rt: create_interruptible_runtime()?,
+            rt: create_async_runtime()?,
             project_id: require_option("project_id", &server.options)?.to_string(),
             client: None,
             scan_result: Vec::default(),

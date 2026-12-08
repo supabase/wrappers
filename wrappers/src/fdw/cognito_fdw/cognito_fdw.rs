@@ -47,7 +47,7 @@ impl ForeignDataWrapper<CognitoFdwError> for CognitoFdw {
                 ))?
             };
 
-        let rt = create_interruptible_runtime()?;
+        let rt = create_async_runtime()?;
         let client = rt.block_on(async {
             // pass credentials directly instead of mutating process env
             let config = aws_config::defaults(BehaviorVersion::latest())

@@ -412,7 +412,7 @@ impl MysqlFdw {
 
 impl ForeignDataWrapper<MysqlFdwError> for MysqlFdw {
     fn new(server: ForeignServer) -> MysqlFdwResult<Self> {
-        let rt = create_interruptible_runtime()?;
+        let rt = create_async_runtime()?;
         let conn_str = match server.options.get("conn_string") {
             Some(conn_str) => conn_str.to_owned(),
             None => {

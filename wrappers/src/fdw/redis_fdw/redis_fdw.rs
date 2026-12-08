@@ -286,7 +286,7 @@ impl ForeignDataWrapper<RedisFdwError> for RedisFdw {
         stats::inc_stats(Self::FDW_NAME, stats::Metric::CreateTimes, 1);
 
         Ok(RedisFdw {
-            rt: create_interruptible_runtime()?,
+            rt: create_async_runtime()?,
             client,
             conn: None,
             src_type: String::default(),

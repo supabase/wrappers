@@ -131,7 +131,7 @@ impl ForeignDataWrapper<AirtableFdwError> for AirtableFdw {
         stats::inc_stats(Self::FDW_NAME, stats::Metric::CreateTimes, 1);
 
         Ok(Self {
-            rt: create_interruptible_runtime()?,
+            rt: create_async_runtime()?,
             client,
             base_url,
             scan_result: None,

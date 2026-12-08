@@ -310,7 +310,7 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
         setup_rustls_default_crypto_provider();
 
         let mut ret = BigQueryFdw {
-            rt: create_interruptible_runtime()?,
+            rt: create_async_runtime()?,
             client: None,
             project_id: require_option("project_id", &server.options)?.to_string(),
             dataset_id: require_option("dataset_id", &server.options)?.to_string(),

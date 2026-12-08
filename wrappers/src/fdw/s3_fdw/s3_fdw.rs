@@ -114,7 +114,7 @@ impl S3Fdw {
 
 impl ForeignDataWrapper<S3FdwError> for S3Fdw {
     fn new(server: ForeignServer) -> S3FdwResult<Self> {
-        let rt = create_interruptible_runtime()?;
+        let rt = create_async_runtime()?;
         let mut ret = S3Fdw {
             rt,
             client: None,

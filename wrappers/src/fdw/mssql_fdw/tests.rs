@@ -5,14 +5,14 @@ mod tests {
     use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::pg_test;
     use pgrx::prelude::*;
-    use supabase_wrappers::prelude::create_interruptible_runtime;
+    use supabase_wrappers::prelude::create_async_runtime;
     use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
     use tokio::net::TcpStream;
     use tokio_util::compat::TokioAsyncWriteCompatExt;
 
     #[pg_test]
     fn mssql_smoketest() {
-        let rt = create_interruptible_runtime().expect("failed to create runtime");
+        let rt = create_async_runtime().expect("failed to create runtime");
 
         let mut config = Config::new();
         config.host("localhost");
@@ -217,7 +217,7 @@ mod tests {
     ///   id=2, name='carol', amount=40.0
     #[pg_test]
     fn mssql_aggregate_pushdown_test() {
-        let rt = create_interruptible_runtime().expect("failed to create runtime");
+        let rt = create_async_runtime().expect("failed to create runtime");
 
         let mut config = Config::new();
         config.host("localhost");

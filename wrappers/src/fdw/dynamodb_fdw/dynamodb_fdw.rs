@@ -56,7 +56,7 @@ impl DynamoDbFdw {
     fn build_client(
         server: &ForeignServer,
     ) -> DynamoDbFdwResult<(supabase_wrappers::runtime::Runtime, Client)> {
-        let rt = create_interruptible_runtime()?;
+        let rt = create_async_runtime()?;
 
         // get AWS credentials from server options
         let creds = {

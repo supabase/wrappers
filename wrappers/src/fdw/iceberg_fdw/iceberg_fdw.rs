@@ -437,7 +437,7 @@ impl ForeignDataWrapper<IcebergFdwError> for IcebergFdw {
             .unwrap_or(8192)
             .clamp(1, 65536);
 
-        let rt = create_interruptible_runtime()?;
+        let rt = create_async_runtime()?;
 
         // create catalog
         // note: only below services are supported now:

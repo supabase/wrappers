@@ -376,7 +376,7 @@ impl MongodbFdw {
 
 impl ForeignDataWrapper<MongodbFdwError> for MongodbFdw {
     fn new(server: ForeignServer) -> MongodbFdwResult<Self> {
-        let rt = create_interruptible_runtime()?;
+        let rt = create_async_runtime()?;
         let conn_str = match server.options.get("conn_string") {
             Some(s) => s.to_owned(),
             None => {

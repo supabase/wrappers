@@ -221,7 +221,7 @@ impl S3VectorsFdw {
 
 impl ForeignDataWrapper<S3VectorsFdwError> for S3VectorsFdw {
     fn new(server: ForeignServer) -> S3VectorsFdwResult<Self> {
-        let rt = create_interruptible_runtime()?;
+        let rt = create_async_runtime()?;
 
         let batch_size = require_option_or("batch_size", &server.options, "300")
             .parse::<usize>()

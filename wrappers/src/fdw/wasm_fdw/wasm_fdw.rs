@@ -439,7 +439,7 @@ impl ForeignDataWrapper<WasmFdwError> for WasmFdw {
             .get("fdw_package_checksum")
             .map(|t| t.as_str());
 
-        let rt = create_interruptible_runtime()?;
+        let rt = create_async_runtime()?;
 
         let mut config = Config::new();
         config.wasm_component_model(true);
