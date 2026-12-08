@@ -34,15 +34,30 @@ use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
 use tokio::runtime::Builder;
 use tokio::task::JoinHandle;
 
 /// The process-wide tokio runtime driving I/O and timers for all FDWs
 static TOKIO_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// How long [`Runtime::run_blocking`] waits for blocking work to stop after
+/// interrupting it on backend termination, before letting the process exit
+pub const TERMINATION_GRACE_MS: u64 = 1000;
+
+/// Whether the next `CHECK_FOR_INTERRUPTS()` will terminate the backend
+fn termination_pending() -> bool {
+    unsafe {
+        pg_sys::InterruptPending != 0
+            && pg_sys::ProcDiePending != 0
+            && pg_sys::InterruptHoldoffCount == 0
+            && pg_sys::CritSectionCount == 0
+    }
+}
 
 /// Process-local socket pair used by wakers to wake up the backend's latch wait
 static WAKE_PIPE: OnceLock<WakePipe> = OnceLock::new();
@@ -145,12 +160,26 @@ impl Runtime {
     /// Runs a future to completion on the current thread, servicing Postgres
     /// interrupts while waiting
     ///
-    /// If a query cancel, `statement_timeout` or backend termination arrives
-    /// while waiting, the corresponding Postgres error is raised and the
-    /// future is dropped.
+    /// If a query cancel or `statement_timeout` arrives while waiting, the
+    /// corresponding Postgres error is raised and the future is dropped. On
+    /// backend termination Postgres exits the process directly from
+    /// `CHECK_FOR_INTERRUPTS()` without unwinding, so the future is not
+    /// dropped, but the process exits.
     ///
     /// Must be called from the backend's main thread.
     pub fn block_on<F: Future>(&self, fut: F) -> F::Output {
+        self.block_on_inner(fut, |_, _| {})
+    }
+
+    /// Like [`Runtime::block_on`], but calls `before_exit` right before a
+    /// pending backend termination is processed, i.e. right before Postgres
+    /// exits the process. Nothing is unwound in that case, so this is the
+    /// last chance to stop work running on other threads.
+    fn block_on_inner<F: Future>(
+        &self,
+        fut: F,
+        mut before_exit: impl FnMut(Pin<&mut F>, &mut Context<'_>),
+    ) -> F::Output {
         let _guard = self.rt.enter();
         let state = Arc::new(BlockOnWaker {
             notified: AtomicBool::new(false),
@@ -167,24 +196,38 @@ impl Runtime {
 
             // Only sleep if the future wasn't woken while it was being polled.
             if !state.notified.load(Ordering::Acquire) {
-                unsafe {
-                    pg_sys::WaitLatchOrSocket(
-                        pg_sys::MyLatch,
-                        (pg_sys::WL_LATCH_SET
-                            | pg_sys::WL_SOCKET_READABLE
-                            | pg_sys::WL_EXIT_ON_PM_DEATH) as _,
-                        self.pipe.rx.as_raw_fd(),
-                        -1,
-                        pg_sys::PG_WAIT_EXTENSION,
-                    );
-                    pg_sys::ResetLatch(pg_sys::MyLatch);
-                }
+                self.wait(-1);
             }
             self.pipe.drain();
             state.notified.store(false, Ordering::Release);
 
-            // Raises an error on cancel / termination, which drops `fut`.
+            if termination_pending() {
+                before_exit(fut.as_mut(), &mut cx);
+            }
+
+            // Raises an error on cancel, which drops `fut`, or exits the
+            // process on termination.
             pgrx::check_for_interrupts!();
+        }
+    }
+
+    /// Waits until the latch is set, the wake socket is readable or `timeout`
+    /// milliseconds pass (-1 waits forever).
+    fn wait(&self, timeout: std::ffi::c_long) {
+        let mut events =
+            pg_sys::WL_LATCH_SET | pg_sys::WL_SOCKET_READABLE | pg_sys::WL_EXIT_ON_PM_DEATH;
+        if timeout >= 0 {
+            events |= pg_sys::WL_TIMEOUT;
+        }
+        unsafe {
+            pg_sys::WaitLatchOrSocket(
+                pg_sys::MyLatch,
+                events as _,
+                self.pipe.rx.as_raw_fd(),
+                timeout as _,
+                pg_sys::PG_WAIT_EXTENSION,
+            );
+            pg_sys::ResetLatch(pg_sys::MyLatch);
         }
     }
 
@@ -194,8 +237,11 @@ impl Runtime {
     /// For synchronous libraries which can't be polled. If a query cancel,
     /// `statement_timeout` or backend termination arrives while waiting,
     /// `on_interrupt` is called to make `f` stop early (e.g. by interrupting a
-    /// query) and the corresponding Postgres error is raised without waiting
-    /// for `f` to return.
+    /// query). On cancel the Postgres error is raised without waiting for `f`
+    /// to return. On termination, the process is about to exit while `f` may
+    /// still be running on another thread (racing with exit handlers and C++
+    /// static destructors), so `f` is given up to
+    /// [`TERMINATION_GRACE_MS`] to return before exiting.
     ///
     /// `f` must not call any Postgres functions, since it doesn't run on the
     /// backend's main thread.
@@ -216,7 +262,25 @@ impl Runtime {
 
         let task = self.rt.spawn_blocking(f);
         let mut on_interrupt = OnDrop(Some(on_interrupt));
-        let result = self.block_on(task);
+        let result = self.block_on_inner(task, |mut task, cx| {
+            // Termination doesn't unwind, so `on_interrupt` has to be called
+            // here, and `f` waited for before the process exits.
+            if let Some(interrupt) = on_interrupt.0.take() {
+                interrupt();
+            }
+            let deadline = Instant::now() + Duration::from_millis(TERMINATION_GRACE_MS);
+            loop {
+                if task.as_mut().poll(cx).is_ready() {
+                    return;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return;
+                }
+                self.wait(left.as_millis().max(1) as _);
+                self.pipe.drain();
+            }
+        });
         on_interrupt.0 = None;
 
         match result {
