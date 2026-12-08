@@ -255,6 +255,41 @@ unsafe fn drop_fdw_modify_state<E: Into<ErrorReport>, W: ForeignDataWrapper<E>>(
     drop(boxed_fdw_state);
 }
 
+/// Runs `f`, a call into the FDW on the modify state `fdw_state`, and cleans up
+/// if an error unwinds out of it.
+///
+/// On a query cancel or termination, Postgres raises an error from inside the
+/// FDW call and aborts the transaction without calling `end_foreign_modify`.
+/// The state lives on the Rust heap, so nothing else would free it and the
+/// FDW instance (connections, runtime, background tasks) would leak. This drops
+/// the state, clears `ri_FdwState` and rethrows the error.
+///
+/// Errors returned by `f` as `Err` are not handled here: the caller still
+/// reports them.
+unsafe fn call_or_drop_on_unwind<E: Into<ErrorReport>, W: ForeignDataWrapper<E>, R>(
+    fdw_state: *mut FdwModifyState<E, W>,
+    rinfo: *mut pg_sys::ResultRelInfo,
+    f: impl FnMut() -> R,
+) -> R {
+    // Raw pointers aren't `UnwindSafe`, so carry them as addresses.
+    let state_addr = fdw_state as usize;
+    let rinfo_addr = rinfo as usize;
+    let prev_ctx_addr = unsafe { pg_sys::CurrentMemoryContext } as usize;
+
+    PgTryBuilder::new(AssertUnwindSafe(f))
+        .catch_others(|e| unsafe {
+            // `PgMemoryContexts::switch_to` doesn't restore the memory context
+            // when unwinding, so `f` may have left the state's `tmp_ctx` current.
+            // Restore the previous one first, as dropping the state deletes
+            // `tmp_ctx` and Postgres doesn't allow deleting the current context.
+            pg_sys::CurrentMemoryContext = prev_ctx_addr as pg_sys::MemoryContext;
+            drop_fdw_modify_state(state_addr as *mut FdwModifyState<E, W>);
+            (*(rinfo_addr as *mut pg_sys::ResultRelInfo)).ri_FdwState = ptr::null_mut();
+            e.rethrow()
+        })
+        .execute()
+}
+
 // find rowid column in relation description
 unsafe fn find_rowid_column(
     target_relation: pg_sys::Relation,
@@ -514,7 +549,7 @@ pub(super) extern "C-unwind" fn begin_foreign_modify<
         let state_ptr = Box::leak(Box::new(state));
         let mut state = PgBox::<FdwModifyState<E, W>>::from_pg(state_ptr as _);
 
-        let result = state.begin_modify();
+        let result = call_or_drop_on_unwind(state.as_ptr(), rinfo, || state.begin_modify());
         if result.is_err() {
             drop_fdw_modify_state(state.as_ptr());
             result.report_unwrap();
@@ -540,29 +575,12 @@ pub(super) extern "C-unwind" fn exec_foreign_insert<
             (*rinfo).ri_FdwState as *mut FdwModifyState<E, W>,
         );
 
-        let state_addr = state.as_ptr() as usize;
-        let rinfo_addr = rinfo as usize;
-        let prev_ctx_addr = pg_sys::CurrentMemoryContext as usize;
-        // On cancel / termination an error unwinds out of the FDW call and
-        // Postgres never calls `end_foreign_modify`, so drop the state here
-        // and rethrow.
-        let result = PgTryBuilder::new(AssertUnwindSafe(|| {
+        let result = call_or_drop_on_unwind(state.as_ptr(), rinfo, || {
             PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
                 let row = utils::tuple_table_slot_to_row(slot);
                 state.insert(&row)
             })
-        }))
-        .catch_others(|e| {
-            // `switch_to` doesn't restore the memory context when unwinding,
-            // so `tmp_ctx` is still current. Restore the previous one first,
-            // as dropping the state deletes `tmp_ctx`.
-            pg_sys::CurrentMemoryContext = prev_ctx_addr as pg_sys::MemoryContext;
-            drop_fdw_modify_state(state_addr as *mut FdwModifyState<E, W>);
-            (*(rinfo_addr as *mut pg_sys::ResultRelInfo)).ri_FdwState =
-                ptr::null::<FdwModifyState<E, W>>() as _;
-            e.rethrow()
-        })
-        .execute();
+        });
         if result.is_err() {
             drop_fdw_modify_state(state.as_ptr());
             (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;
@@ -600,13 +618,7 @@ pub(super) extern "C-unwind" fn exec_foreign_delete<
             (*rinfo).ri_FdwState as *mut FdwModifyState<E, W>,
         );
 
-        let state_addr = state.as_ptr() as usize;
-        let rinfo_addr = rinfo as usize;
-        let prev_ctx_addr = pg_sys::CurrentMemoryContext as usize;
-        // On cancel / termination an error unwinds out of the FDW call and
-        // Postgres never calls `end_foreign_modify`, so drop the state here
-        // and rethrow.
-        let result = PgTryBuilder::new(AssertUnwindSafe(|| {
+        let result = call_or_drop_on_unwind(state.as_ptr(), rinfo, || {
             PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
                 let cell = get_rowid_cell(&state, plan_slot);
                 if let Some(rowid) = cell {
@@ -615,18 +627,7 @@ pub(super) extern "C-unwind" fn exec_foreign_delete<
                     Ok(())
                 }
             })
-        }))
-        .catch_others(|e| {
-            // `switch_to` doesn't restore the memory context when unwinding,
-            // so `tmp_ctx` is still current. Restore the previous one first,
-            // as dropping the state deletes `tmp_ctx`.
-            pg_sys::CurrentMemoryContext = prev_ctx_addr as pg_sys::MemoryContext;
-            drop_fdw_modify_state(state_addr as *mut FdwModifyState<E, W>);
-            (*(rinfo_addr as *mut pg_sys::ResultRelInfo)).ri_FdwState =
-                ptr::null::<FdwModifyState<E, W>>() as _;
-            e.rethrow()
-        })
-        .execute();
+        });
         if result.is_err() {
             drop_fdw_modify_state(state.as_ptr());
             (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;
@@ -653,13 +654,7 @@ pub(super) extern "C-unwind" fn exec_foreign_update<
             (*rinfo).ri_FdwState as *mut FdwModifyState<E, W>,
         );
 
-        let state_addr = state.as_ptr() as usize;
-        let rinfo_addr = rinfo as usize;
-        let prev_ctx_addr = pg_sys::CurrentMemoryContext as usize;
-        // On cancel / termination an error unwinds out of the FDW call and
-        // Postgres never calls `end_foreign_modify`, so drop the state here
-        // and rethrow.
-        let result = PgTryBuilder::new(AssertUnwindSafe(|| {
+        let result = call_or_drop_on_unwind(state.as_ptr(), rinfo, || {
             PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
                 let rowid_cell = get_rowid_cell(&state, plan_slot);
                 if let Some(rowid) = rowid_cell {
@@ -690,18 +685,7 @@ pub(super) extern "C-unwind" fn exec_foreign_update<
                     Ok(())
                 }
             })
-        }))
-        .catch_others(|e| {
-            // `switch_to` doesn't restore the memory context when unwinding,
-            // so `tmp_ctx` is still current. Restore the previous one first,
-            // as dropping the state deletes `tmp_ctx`.
-            pg_sys::CurrentMemoryContext = prev_ctx_addr as pg_sys::MemoryContext;
-            drop_fdw_modify_state(state_addr as *mut FdwModifyState<E, W>);
-            (*(rinfo_addr as *mut pg_sys::ResultRelInfo)).ri_FdwState =
-                ptr::null::<FdwModifyState<E, W>>() as _;
-            e.rethrow()
-        })
-        .execute();
+        });
         if result.is_err() {
             drop_fdw_modify_state(state.as_ptr());
             (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;
@@ -731,7 +715,7 @@ pub(super) extern "C-unwind" fn end_foreign_modify<
         // here just to tell PgBox don't free the state, instead we will handle
         // drop the state by ourselves
         let mut state = PgBox::<FdwModifyState<E, W>>::from_pg(fdw_state);
-        let result = state.end_modify();
+        let result = call_or_drop_on_unwind(state.as_ptr(), rinfo, || state.end_modify());
         drop_fdw_modify_state(state.as_ptr());
         (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;
 
