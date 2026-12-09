@@ -445,7 +445,6 @@ mod tests {
                      tmcol, tscol, ucol, btcol
                    ) VALUES (
                      1, true, 42, 3.14, 2.718281828459045,
-                     -- 28 digits, since rust_decimal holds at most 28 and a 32-digit value writes NULL
                      123456789012.1234567890123456, 'test text', '2023-01-01',
                      '12:34:56.789012', '2023-01-01 12:00:00.123456',
                      '550e8400-e29b-41d4-a716-446655440000',
@@ -475,6 +474,14 @@ mod tests {
                     ("btcol", Some("\\x48656c6c6f20576f726c6421")),
                 ],
             );
+            c.update(
+                "INSERT INTO test_create_table(id, ncol) VALUES (2, 1234567890123456.1234567890123456)",
+                None,
+                &[],
+            )
+            .unwrap();
+            // rust_decimal holds at most 28 digits, so a 32-digit value writes NULL
+            assert_cols(c, "test_create_table WHERE id = 2", &[("ncol", None)]);
 
             // -------------- test schema evolution. -------------------
 
