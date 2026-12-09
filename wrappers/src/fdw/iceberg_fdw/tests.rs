@@ -472,6 +472,38 @@ mod tests {
                 );
             }
 
+            c.update(
+                r#"INSERT INTO iceberg.bids(
+                      datetime, symbol, pat_col_year, pat_col_month, pat_col_hour
+                   ) VALUES (
+                     '2025-01-01 00:00:00', 'BND',
+                     '2024-12-31 23:00:00', '2025-01-01', '2025-01-01 00:00:00'
+                   )
+                "#,
+                None,
+                &[],
+            )
+            .unwrap();
+            // `iceberg_fdw/utils.rs` approximates years as 365.25 days and months as 30.44 days,
+            // so this row lands in pat_year 2025 and pat_month 2024-12 (not 2024 and 2025-01) and
+            // the year and month filters prune it. Pinned until the transforms are exact.
+            for (filter, count) in [
+                ("", "1"),
+                (" AND pat_col_year = '2024-12-31 23:00:00'", "0"),
+                (" AND pat_col_month = '2025-01-01'", "0"),
+                (
+                    " AND pat_col_year >= '2024-12-31' AND pat_col_year < '2025-01-01'",
+                    "0",
+                ),
+                (" AND pat_col_hour = '2025-01-01 00:00:00'", "1"),
+            ] {
+                assert_cols(
+                    c,
+                    &format!("iceberg.bids WHERE symbol = 'BND'{filter}"),
+                    &[("count(*)", Some(count))],
+                );
+            }
+
             // test data insertion partitioning and sorting
             c.update(
                 r#"INSERT INTO iceberg.asks(
