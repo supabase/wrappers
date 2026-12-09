@@ -144,6 +144,7 @@ mod tests {
             )
             .unwrap();
 
+            // reach the Float64 to numeric and timestamptz decode paths
             c.update(
                 r#"
                 CREATE FOREIGN TABLE s3_test_table_parquet_gz (
@@ -154,10 +155,10 @@ mod tests {
                   int_col integer,
                   bigint_col bigint,
                   float_col real,
-                  double_col double precision,
+                  double_col numeric,
                   date_string_col text,
                   string_col text,
-                  timestamp_col timestamp
+                  timestamp_col timestamptz
                 )
                 SERVER s3_server
                 OPTIONS (
@@ -241,7 +242,11 @@ mod tests {
             check_test_table("s3_test_table_jsonl_bz");
             check_test_table("s3_test_table_tsv");
 
-            for table in ["s3_test_table_parquet", "s3_test_table_parquet_gz"] {
+            // gz table declares `timestamp_col` as timestamptz
+            for (table, ts) in [
+                ("s3_test_table_parquet", "2009-01-01 00:01:00"),
+                ("s3_test_table_parquet_gz", "2009-01-01 00:01:00+00"),
+            ] {
                 assert_cols(
                     c,
                     &format!("{table} WHERE id = 1"),
@@ -256,7 +261,7 @@ mod tests {
                         ("double_col", Some("10.1")),
                         ("date_string_col", Some("01/01/09")),
                         ("string_col", Some("1")),
-                        ("timestamp_col", Some("2009-01-01 00:01:00")),
+                        ("timestamp_col", Some(ts)),
                     ],
                 );
             }
