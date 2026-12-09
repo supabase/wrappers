@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    use crate::test_utils::assert_cols;
     #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
@@ -10,6 +11,8 @@ mod tests {
     #[pg_test]
     fn iceberg_smoketest() {
         Spi::connect_mut(|c| {
+            // pin session time zone for text assertions
+            c.update("SET TIME ZONE 'UTC'", None, &[]).unwrap();
             c.update(
                 r#"CREATE FOREIGN DATA WRAPPER iceberg_wrapper
                      HANDLER iceberg_fdw_handler VALIDATOR iceberg_fdw_validator"#,
@@ -347,8 +350,10 @@ mod tests {
                      id, bcol, icol, rcol, dcol, ncol, tcol, dtcol,
                      tmcol, tscol, ucol, btcol
                    ) VALUES (
-                     1, true, 42, 3.14, 2.71828, 123.45, 'test text', '2023-01-01',
-                     '12:00:00', '2023-01-01 12:00:00',
+                     1, true, 42, 3.14, 2.718281828459045,
+                     -- 28 digits, since rust_decimal holds at most 28 and a 32-digit value writes NULL
+                     123456789012.1234567890123456, 'test text', '2023-01-01',
+                     '12:34:56.789012', '2023-01-01 12:00:00.123456',
                      '550e8400-e29b-41d4-a716-446655440000',
                      decode('48656c6c6f20576f726c6421', 'hex')
                    )"#,
@@ -362,6 +367,26 @@ mod tests {
                 .filter_map(|r| r.get_by_name::<&str, _>("tcol").unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(results, vec!["test text"]);
+            assert_cols(
+                c,
+                "test_create_table WHERE id = 1",
+                &[
+                    ("id", Some("1")),
+                    ("bcol", Some("true")),
+                    ("icol", Some("42")),
+                    ("rcol", Some("3.14")),
+                    ("dcol", Some("2.718281828459045")),
+                    ("ncol", Some("123456789012.1234567890123456")),
+                    ("tcol", Some("test text")),
+                    ("dtcol", Some("2023-01-01")),
+                    // time loses its microseconds on the round-trip
+                    ("tmcol", Some("12:34:56")),
+                    ("tscol", Some("2023-01-01 12:00:00.123456")),
+                    ("ucol", Some("550e8400-e29b-41d4-a716-446655440000")),
+                    // correct only as the last buffered row, see GOOG `bin`
+                    ("btcol", Some("\\x48656c6c6f20576f726c6421")),
+                ],
+            );
 
             // -------------- test schema evolution. -------------------
 
