@@ -685,6 +685,48 @@ mod tests {
                 "SELECT SUM(amount) FROM mysql_agg.orders WHERE id IN (1, 2, 3)"
             );
 
+            // --- Negative: WHERE that is not turned into a qual — must NOT push down ---
+            // length(name) > 3 → Alice, Carol, Dave
+            let sql = "SELECT COUNT(*) FROM mysql_agg.orders WHERE length(name) > 3";
+            let cnt: i64 = c
+                .select(sql, None, &[])
+                .unwrap()
+                .first()
+                .get_one::<i64>()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                cnt, 3,
+                "COUNT(*) WHERE length(name) > 3 expected 3, got {cnt}"
+            );
+            assert_not_pushed_down!(c, sql);
+
+            // --- Negative: GROUPING SETS — must NOT push down ---
+            let sql = "SELECT status, COUNT(*) AS cnt FROM mysql_agg.orders
+                       GROUP BY GROUPING SETS ((status), ())";
+            let mut rows: Vec<(Option<String>, i64)> = c
+                .select(sql, None, &[])
+                .unwrap()
+                .map(|r| {
+                    let st = r
+                        .get_by_name::<&str, _>("status")
+                        .unwrap()
+                        .map(str::to_string);
+                    let n = r.get_by_name::<i64, _>("cnt").unwrap().unwrap();
+                    (st, n)
+                })
+                .collect();
+            rows.sort();
+            assert_eq!(
+                rows,
+                vec![
+                    (None, 5),
+                    (Some("active".to_string()), 3),
+                    (Some("inactive".to_string()), 2)
+                ]
+            );
+            assert_not_pushed_down!(c, sql);
+
             // --- Subquery table: verify aggregate pushdown through starts_with('(') branch ---
             // COUNT(*) over the subquery — same 5 rows
             let cnt: i64 = c
