@@ -240,7 +240,8 @@ mod tests {
                       map2, map3, map4, map5, map6,
                       list2, list3, list4, list5, list6,
                       pat_col_year, pat_col_month, pat_col_hour,
-                      pat_bcol, pat_icol, pat_lcol, pat_tcol
+                      pat_bcol, pat_icol, pat_lcol, pat_tcol,
+                      pat_tzcol, pat_dtcol2, pat_tzcol2, pat_tzcol3
                    ) VALUES
                    ('2025-09-15 11:22:33', 'GOOG', 123.45, 1.23456, 123.345,
                      '2025-09-15', '2025-09-15 11:22:33+00:00',
@@ -253,7 +254,9 @@ mod tests {
                      null, null, null, null, null,
                      null, null, null, null, null,
                      '2025-09-15 11:22:33+00:00', '2025-09-15', '2025-09-15 11:22:33',
-                     true, 123, 345, '2025-09-15 11:22:33'
+                     true, 123, 345, '2025-09-15 11:22:33',
+                     '2025-09-15 11:22:33+00', '2025-09-15', '2025-09-15 11:22:33+00',
+                     '2025-09-15 11:22:33+00'
                    ),
                    ('2025-09-16 11:22:33', 'META', 123.45, 1.23456, 123.345,
                      '2025-09-16', '2025-09-16 11:22:33+00:00',
@@ -266,6 +269,7 @@ mod tests {
                      '{"aa": 222.33}', '{"aa": null, "bb": true}', '{"aa": 123}', '{"aa": 345}', '{"aa": 12.34}',
                      '[12, null, 56]', '[12.34, 56.78]', '[true, false]', '[1, 2]', '[123.45, 0.0]',
                      '2025-09-16 11:22:33+00:00', '2025-09-16', '2025-09-16 11:22:33',
+                     null, null, null, null,
                      null, null, null, null
                    )
                 "#,
@@ -305,6 +309,106 @@ mod tests {
                     "valid": false,
                 })]
             );
+            assert_cols(
+                c,
+                "iceberg.bids WHERE symbol = 'GOOG'",
+                &[
+                    ("datetime", Some("2025-09-15 11:22:33")),
+                    ("symbol", Some("GOOG")),
+                    ("bid", Some("123.45")),
+                    ("ask", Some("1.23456")),
+                    ("amt", Some("123.345")),
+                    ("dt", Some("2025-09-15")),
+                    ("tstz", Some("2025-09-15 11:22:33+00")),
+                    ("list", Some(r#"["row1a", "row1b"]"#)),
+                    ("map", Some(r#"{"key1a": "value1a", "key1b": "value1b"}"#)),
+                    (
+                        "details",
+                        Some(
+                            r#"{"count": 33, "valid": false, "count2": 44, "balance": 888.99, "balance2": 33.44, "created_by": "foo"}"#,
+                        ),
+                    ),
+                    ("uid", None),
+                    ("lcol", Some("123456789")),
+                    // `bin` unasserted: the first buffered row's bytea reads back as freed memory
+                    ("map2", None),
+                    ("map3", None),
+                    ("map4", None),
+                    ("map5", None),
+                    ("map6", None),
+                    ("list2", None),
+                    ("list3", None),
+                    ("list4", None),
+                    ("list5", None),
+                    ("list6", None),
+                    ("pat_col_year", Some("2025-09-15 11:22:33")),
+                    ("pat_col_month", Some("2025-09-15")),
+                    ("pat_col_hour", Some("2025-09-15 11:22:33")),
+                    ("pat_bcol", Some("true")),
+                    ("pat_icol", Some("123")),
+                    ("pat_lcol", Some("345")),
+                    ("pat_tcol", Some("2025-09-15 11:22:33")),
+                    ("pat_tzcol", Some("2025-09-15 11:22:33+00")),
+                    ("pat_dtcol2", Some("2025-09-15")),
+                    ("pat_tzcol2", Some("2025-09-15 11:22:33+00")),
+                    ("pat_tzcol3", Some("2025-09-15 11:22:33+00")),
+                ],
+            );
+            assert_cols(
+                c,
+                "iceberg.bids WHERE symbol = 'META'",
+                &[
+                    ("datetime", Some("2025-09-16 11:22:33")),
+                    ("symbol", Some("META")),
+                    ("bid", Some("123.45")),
+                    ("ask", Some("1.23456")),
+                    ("amt", Some("123.345")),
+                    ("dt", Some("2025-09-16")),
+                    ("tstz", Some("2025-09-16 11:22:33+00")),
+                    ("list", None),
+                    ("map", None),
+                    ("details", None),
+                    ("uid", None),
+                    ("lcol", Some("123456789")),
+                    // correct only as the last buffered row, see GOOG `bin`
+                    ("bin", Some(r#"\xdeadbeef"#)),
+                    ("map2", Some(r#"{"aa": 222.33}"#)),
+                    // read path drops null map values (inserted `{"aa": null, "bb": true}`)
+                    ("map3", Some(r#"{"bb": true}"#)),
+                    ("map4", Some(r#"{"aa": 123}"#)),
+                    ("map5", Some(r#"{"aa": 345}"#)),
+                    ("map6", Some(r#"{"aa": 12.34}"#)),
+                    ("list2", Some("[12, null, 56]")),
+                    ("list3", Some("[12.34, 56.78]")),
+                    ("list4", Some("[true, false]")),
+                    ("list5", Some("[1, 2]")),
+                    ("list6", Some("[123.45, 0.0]")),
+                    ("pat_col_year", Some("2025-09-16 11:22:33")),
+                    ("pat_col_month", Some("2025-09-16")),
+                    ("pat_col_hour", Some("2025-09-16 11:22:33")),
+                    ("pat_bcol", None),
+                    ("pat_icol", None),
+                    ("pat_lcol", None),
+                    ("pat_tcol", None),
+                    ("pat_tzcol", None),
+                    ("pat_dtcol2", None),
+                    ("pat_tzcol2", None),
+                    ("pat_tzcol3", None),
+                ],
+            );
+            // date and timestamptz partition transforms
+            for cond in [
+                "pat_tzcol = '2025-09-15 11:22:33+00'",
+                "pat_dtcol2 = '2025-09-15'",
+                "pat_tzcol2 = '2025-09-15 11:22:33+00'",
+                "pat_tzcol3 = '2025-09-15 11:22:33+00'",
+            ] {
+                assert_cols(
+                    c,
+                    &format!("iceberg.bids WHERE {cond}"),
+                    &[("symbol", Some("GOOG"))],
+                );
+            }
 
             // test data insertion partitioning and sorting
             c.update(
@@ -318,6 +422,22 @@ mod tests {
                 &[],
             )
             .unwrap();
+            assert_cols(
+                c,
+                "iceberg.asks WHERE symbol = 'GOOG'",
+                &[
+                    ("datetime", Some("2025-09-15 11:22:33")),
+                    ("ask", Some("123.45")),
+                ],
+            );
+            assert_cols(
+                c,
+                "iceberg.asks WHERE symbol = 'AMPL'",
+                &[
+                    ("datetime", Some("2025-09-15 10:20:30")),
+                    ("ask", Some("111.22")),
+                ],
+            );
 
             // test auto-create Iceberg table
             c.update(
