@@ -231,7 +231,7 @@ supabase-wrappers = { path = "../supabase-wrappers", default-features = false }
 # Since Rustls 0.22, it is required to choose the provider of the cryptographic
 # primitives at start.
 # ref: https://docs.rs/rustls/latest/rustls/index.html#cryptography-providers
-rustls = "0.23.37"
+rustls = "0.23.46"
 
 # for clickhouse_fdw
 clickhouse-rs = { git = "https://github.com/burmecia/clickhouse-rs.git", branch = "supabase-patch", features = [
