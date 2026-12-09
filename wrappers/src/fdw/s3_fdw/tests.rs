@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    use crate::test_utils::assert_cols;
     #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
@@ -8,6 +9,8 @@ mod tests {
     #[pg_test]
     fn s3_smoketest() {
         Spi::connect_mut(|c| {
+            // pin session time zone for text assertions
+            c.update("SET TIME ZONE 'UTC'", None, &[]).unwrap();
             c.update(
                 r#"CREATE FOREIGN DATA WRAPPER s3_wrapper
                      HANDLER s3_fdw_handler VALIDATOR s3_fdw_validator"#,
@@ -120,9 +123,14 @@ mod tests {
                 CREATE FOREIGN TABLE s3_test_table_parquet (
                   id integer,
                   bool_col boolean,
+                  tinyint_col integer,
+                  smallint_col integer,
+                  int_col integer,
                   bigint_col bigint,
                   float_col real,
+                  double_col double precision,
                   date_string_col text,
+                  string_col text,
                   timestamp_col timestamp
                 )
                 SERVER s3_server
@@ -141,9 +149,14 @@ mod tests {
                 CREATE FOREIGN TABLE s3_test_table_parquet_gz (
                   id integer,
                   bool_col boolean,
+                  tinyint_col integer,
+                  smallint_col integer,
+                  int_col integer,
                   bigint_col bigint,
                   float_col real,
+                  double_col double precision,
                   date_string_col text,
+                  string_col text,
                   timestamp_col timestamp
                 )
                 SERVER s3_server
@@ -165,10 +178,14 @@ mod tests {
                     "Survived" bigint,
                     "Pclass" bigint,
                     "Name" text,
+                    "Sex" text,
                     "Age" double precision,
                     "SibSp" bigint,
                     "Parch" bigint,
-                    "Fare" double precision
+                    "Ticket" text,
+                    "Fare" double precision,
+                    "Cabin" text,
+                    "Embarked" text
                 )
                 SERVER s3_server
                 OPTIONS (
@@ -240,6 +257,25 @@ mod tests {
 
             check_parquet_table("s3_test_table_parquet");
             check_parquet_table("s3_test_table_parquet_gz");
+            for table in ["s3_test_table_parquet", "s3_test_table_parquet_gz"] {
+                assert_cols(
+                    c,
+                    &format!("{table} WHERE id = 1"),
+                    &[
+                        ("id", Some("1")),
+                        ("bool_col", Some("false")),
+                        ("tinyint_col", Some("1")),
+                        ("smallint_col", Some("1")),
+                        ("int_col", Some("1")),
+                        ("bigint_col", Some("10")),
+                        ("float_col", Some("1.1")),
+                        ("double_col", Some("10.1")),
+                        ("date_string_col", Some("01/01/09")),
+                        ("string_col", Some("1")),
+                        ("timestamp_col", Some("2009-01-01 00:01:00")),
+                    ],
+                );
+            }
 
             let sql = "SELECT * FROM s3_test_table_parquet_titanic ORDER BY 1 LIMIT 1";
             let results = c
@@ -252,6 +288,29 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(results, vec![(1, "Braund, Mr. Owen Harris")]);
+            assert_cols(
+                c,
+                r#"s3_test_table_parquet_titanic WHERE "PassengerId" = 1"#,
+                &[
+                    (r#""PassengerId""#, Some("1")),
+                    (r#""Survived""#, Some("0")),
+                    (r#""Pclass""#, Some("3")),
+                    (r#""Name""#, Some("Braund, Mr. Owen Harris")),
+                    (r#""Sex""#, Some("male")),
+                    (r#""Age""#, Some("22")),
+                    (r#""SibSp""#, Some("1")),
+                    (r#""Parch""#, Some("0")),
+                    (r#""Ticket""#, Some("A/5 21171")),
+                    (r#""Fare""#, Some("7.25")),
+                    (r#""Cabin""#, None),
+                    (r#""Embarked""#, Some("S")),
+                ],
+            );
+            assert_cols(
+                c,
+                r#"s3_test_table_parquet_titanic WHERE "PassengerId" = 6"#,
+                &[(r#""Age""#, None)],
+            );
         });
     }
 
