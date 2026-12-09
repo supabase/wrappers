@@ -213,6 +213,53 @@ mod tests {
                 .map(|v| v.0.clone())
                 .collect::<Vec<_>>();
             assert_eq!(results, vec![json!({"nn": "qq", "nn2": "pp"})]);
+            assert_cols(
+                c,
+                "iceberg.bids WHERE symbol = 'APL'",
+                &[
+                    ("datetime", Some("2025-05-15 09:30:00.123456")),
+                    ("symbol", Some("APL")),
+                    ("bid", Some("12.34")),
+                    ("ask", Some("54.32")),
+                    ("amt", Some("998.000")),
+                    ("tstz", Some("2025-05-16 04:34:56+00")),
+                    (
+                        "details",
+                        Some(
+                            r#"{"count": 42, "valid": true, "balance": 222.33, "created_by": "alice"}"#,
+                        ),
+                    ),
+                    ("map", Some(r#"{"nn": "qq", "nn2": "pp"}"#)),
+                    ("bcol", Some("true")),
+                    ("pat_col_year", Some("2025-05-15 09:30:00.123456")),
+                    ("pat_col_month", Some("2025-05-16")),
+                    ("tcol", Some("04:23:01")),
+                    ("dt", None),
+                    ("uid", None),
+                    ("bin", None),
+                    ("list", None),
+                    ("icol", None),
+                    ("lcol", None),
+                ],
+            );
+            assert_cols(
+                c,
+                "iceberg.bids WHERE symbol = 'MCS'",
+                &[
+                    ("datetime", Some("2025-05-16 10:45:30.654321")),
+                    ("symbol", Some("MCS")),
+                    ("bid", Some("33.44")),
+                    ("ask", Some("11.22")),
+                    ("amt", None),
+                    ("dt", Some("2025-05-16")),
+                    ("uid", Some("42424242-4242-4242-4242-424242424242")),
+                    ("bin", Some(r#"\x43434343434343434343434343434343"#)),
+                    ("list", Some(r#"["xx", "yy"]"#)),
+                    ("map", Some(r#"{"kk": "val", "kk2": "123.4"}"#)),
+                    ("icol", Some("1234")),
+                    ("lcol", Some("5678")),
+                ],
+            );
 
             // test pushdown
             let _results = c
