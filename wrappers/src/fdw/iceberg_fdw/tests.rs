@@ -260,6 +260,21 @@ mod tests {
                     ("lcol", Some("5678")),
                 ],
             );
+            // filter values go through iceberg `Datum` conversion and can prune files
+            for (cond, symbol) in [
+                ("bid = 12.34::real", "APL"),
+                ("amt = 998", "APL"),
+                ("datetime = '2025-05-15 09:30:00.123456'", "APL"),
+                ("tstz = '2025-05-16 04:34:56+00'", "APL"),
+                ("uid = '42424242-4242-4242-4242-424242424242'", "MCS"),
+                (r"bin = '\x43434343434343434343434343434343'", "MCS"),
+            ] {
+                assert_cols(
+                    c,
+                    &format!("iceberg.bids WHERE {cond}"),
+                    &[("symbol", Some(symbol))],
+                );
+            }
 
             // test pushdown
             let _results = c
@@ -627,6 +642,48 @@ mod tests {
                 .filter_map(|r| r.get_by_name::<&str, _>("name").unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(names, vec!["dave"]);
+        });
+    }
+
+    // iceberg 0.8 can't filter rows on a `time` column. Pinned until it can
+    #[pg_test]
+    #[should_panic(expected = "Converting datum from type Time to arrow not supported yet")]
+    fn iceberg_time_filter_unsupported() {
+        Spi::connect_mut(|c| {
+            c.update(
+                r#"CREATE FOREIGN DATA WRAPPER iceberg_wrapper
+                     HANDLER iceberg_fdw_handler VALIDATOR iceberg_fdw_validator"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update(
+                r#"CREATE SERVER iceberg_server
+                     FOREIGN DATA WRAPPER iceberg_wrapper
+                     OPTIONS (
+                       aws_access_key_id 'admin',
+                       aws_secret_access_key 'password',
+                       catalog_uri 'http://localhost:8181',
+                       warehouse 'warehouse',
+                       "s3.endpoint" 'http://localhost:8000'
+                     )"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update("CREATE SCHEMA iceberg", None, &[]).unwrap();
+            c.update(
+                r#"IMPORT FOREIGN SCHEMA "docs_example" LIMIT TO (bids)
+                     FROM SERVER iceberg_server INTO iceberg"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert_cols(
+                c,
+                "iceberg.bids WHERE tcol = '04:23:01'",
+                &[("symbol", Some("APL"))],
+            );
         });
     }
 
