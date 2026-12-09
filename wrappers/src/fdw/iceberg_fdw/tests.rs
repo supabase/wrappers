@@ -5,8 +5,6 @@ mod tests {
     #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
-    use serde_json::json;
-    use std::str::FromStr;
 
     #[pg_test]
     fn iceberg_smoketest() {
@@ -126,93 +124,6 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(results, vec![pgrx::datum::Date::new(2025, 5, 16).unwrap()]);
 
-            let results = c
-                .select(
-                    "SELECT tstz FROM iceberg.bids WHERE symbol like 'APL%'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| {
-                    r.get_by_name::<pgrx::datum::TimestampWithTimeZone, _>("tstz")
-                        .unwrap()
-                        .map(|t| t.to_utc())
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                results,
-                vec![
-                    pgrx::datum::TimestampWithTimeZone::from_str("2025-05-16T12:34:56+08:00")
-                        .unwrap()
-                        .to_utc()
-                ]
-            );
-
-            let results = c
-                .select(
-                    "SELECT bin FROM iceberg.bids WHERE symbol = 'MCS'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<&[u8], _>("bin").unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec![&[67u8; 16]]);
-
-            let results = c
-                .select(
-                    "SELECT uid FROM iceberg.bids WHERE symbol = 'MCS'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<pgrx::datum::Uuid, _>("uid").unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec![pgrx::datum::Uuid::from_bytes([66u8; 16])]);
-
-            let results = c
-                .select(
-                    "SELECT details FROM iceberg.bids WHERE symbol = 'APL'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<pgrx::datum::JsonB, _>("details").unwrap())
-                .map(|v| v.0.clone())
-                .collect::<Vec<_>>();
-            assert_eq!(
-                results,
-                vec![json!({
-                    "created_by": "alice",
-                    "balance": 222.33,
-                    "count": 42,
-                    "valid": true
-                })]
-            );
-
-            let results = c
-                .select(
-                    "SELECT list FROM iceberg.bids WHERE symbol = 'MCS'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<pgrx::datum::JsonB, _>("list").unwrap())
-                .map(|v| v.0.clone())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec![json!(["xx", "yy"])]);
-
-            let results = c
-                .select(
-                    "SELECT map FROM iceberg.bids WHERE symbol = 'APL'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<pgrx::datum::JsonB, _>("map").unwrap())
-                .map(|v| v.0.clone())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec![json!({"nn": "qq", "nn2": "pp"})]);
             assert_cols(
                 c,
                 "iceberg.bids WHERE symbol = 'APL'",
@@ -340,37 +251,6 @@ mod tests {
             )
             .unwrap();
 
-            let results = c
-                .select(
-                    "SELECT * FROM iceberg.bids WHERE symbol = 'GOOG'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<&str, _>("symbol").unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec!["GOOG"]);
-            let results = c
-                .select(
-                    "SELECT details FROM iceberg.bids WHERE symbol = 'GOOG'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<pgrx::datum::JsonB, _>("details").unwrap())
-                .map(|v| v.0.clone())
-                .collect::<Vec<_>>();
-            assert_eq!(
-                results,
-                vec![json!({
-                    "created_by": "foo",
-                    "balance": 888.99,
-                    "balance2": 33.44,
-                    "count": 33,
-                    "count2": 44,
-                    "valid": false,
-                })]
-            );
             assert_cols(
                 c,
                 "iceberg.bids WHERE symbol = 'GOOG'",
@@ -575,12 +455,6 @@ mod tests {
                 &[],
             )
             .unwrap();
-            let results = c
-                .select("SELECT * FROM test_create_table", None, &[])
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<&str, _>("tcol").unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec!["test text"]);
             assert_cols(
                 c,
                 "test_create_table WHERE id = 1",

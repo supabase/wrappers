@@ -241,22 +241,6 @@ mod tests {
             check_test_table("s3_test_table_jsonl_bz");
             check_test_table("s3_test_table_tsv");
 
-            let check_parquet_table = |table| {
-                let sql = format!("SELECT * FROM {table} ORDER BY id LIMIT 1");
-                let results = c
-                    .select(&sql, None, &[])
-                    .unwrap()
-                    .filter_map(|r| {
-                        r.get_by_name::<i32, _>("id")
-                            .unwrap()
-                            .zip(r.get_by_name::<&str, _>("date_string_col").unwrap())
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(results, vec![(0, "01/01/09")]);
-            };
-
-            check_parquet_table("s3_test_table_parquet");
-            check_parquet_table("s3_test_table_parquet_gz");
             for table in ["s3_test_table_parquet", "s3_test_table_parquet_gz"] {
                 assert_cols(
                     c,
@@ -277,17 +261,6 @@ mod tests {
                 );
             }
 
-            let sql = "SELECT * FROM s3_test_table_parquet_titanic ORDER BY 1 LIMIT 1";
-            let results = c
-                .select(sql, None, &[])
-                .unwrap()
-                .filter_map(|r| {
-                    r.get_by_name::<i64, _>("PassengerId")
-                        .unwrap()
-                        .zip(r.get_by_name::<&str, _>("Name").unwrap())
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec![(1, "Braund, Mr. Owen Harris")]);
             assert_cols(
                 c,
                 r#"s3_test_table_parquet_titanic WHERE "PassengerId" = 1"#,
