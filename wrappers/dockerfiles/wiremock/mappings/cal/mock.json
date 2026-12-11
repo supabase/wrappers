@@ -1,0 +1,203 @@
+{
+  "mappings": [
+    {
+      "name": "cal: my profile",
+      "request": {
+        "method": "GET",
+        "urlPath": "/cal/me",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer 1234567890" }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "status": "success",
+          "data": {
+            "id": 1234567,
+            "email": "test@test.com",
+            "timeFormat": 12,
+            "defaultScheduleId": 123456,
+            "weekStart": "Sunday",
+            "timeZone": "Australia/Sydney",
+            "username": "test",
+            "organizationId": null
+          }
+        }
+      }
+    },
+    {
+      "name": "cal: list bookings",
+      "request": {
+        "method": "GET",
+        "urlPath": "/cal/bookings",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer 1234567890" }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "status": "success",
+          "data": {
+            "bookings": [
+              {
+                "id": 103,
+                "uid": "booking-103",
+                "title": "15 Min Meeting between Test and Alice",
+                "startTime": "2024-12-12T10:00:00.000Z",
+                "endTime": "2024-12-12T10:15:00.000Z",
+                "status": "ACCEPTED",
+                "eventTypeId": 1
+              }
+            ],
+            "recurringInfo": [],
+            "totalCount": 1,
+            "hasMore": false,
+            "nextCursor": null
+          }
+        }
+      }
+    },
+    {
+      "name": "cal: event types",
+      "request": {
+        "method": "GET",
+        "urlPath": "/cal/event-types",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer 1234567890" }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "status": "success",
+          "data": {
+            "eventTypeGroups": [
+              {
+                "teamId": null,
+                "membershipRole": null,
+                "bookerUrl": "https://cal.com",
+                "profile": { "slug": "test", "name": "Test" },
+                "metadata": { "membershipCount": 0, "readOnly": false },
+                "eventTypes": [
+                  { "id": 1, "slug": "15min", "title": "15 Min Meeting", "length": 15 },
+                  { "id": 2, "slug": "30min", "title": "30 Min Meeting", "length": 30 }
+                ]
+              }
+            ],
+            "profiles": [],
+            "allUsersAcrossAllEventTypes": []
+          }
+        }
+      }
+    },
+    {
+      "name": "cal: schedules",
+      "request": {
+        "method": "GET",
+        "urlPath": "/cal/schedules",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer 1234567890" }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "status": "success",
+          "data": [
+            {
+              "id": 123456,
+              "name": "Working Hours",
+              "userId": 1234567,
+              "timeZone": "Australia/Sydney",
+              "isDefault": true,
+              "availability": [],
+              "dateOverrides": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cal: create booking",
+      "request": {
+        "method": "POST",
+        "urlPath": "/cal/bookings",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer 1234567890" },
+          "cal-api-version": { "equalTo": "2024-08-13" }
+        },
+        "bodyPatterns": [
+          {
+            "equalToJson": {
+              "start": "2024-12-12T10:00:00Z",
+              "eventTypeId": 1,
+              "attendee": {
+                "name": "Alice",
+                "email": "alice@test.com",
+                "timeZone": "Australia/Sydney"
+              }
+            }
+          }
+        ]
+      },
+      "response": {
+        "status": 201,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "status": "success",
+          "data": { "id": 103, "uid": "booking-103", "status": "accepted" }
+        }
+      }
+    },
+    {
+      "name": "cal: calendars",
+      "request": {
+        "method": "GET",
+        "urlPath": "/cal/calendars",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer 1234567890" }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "status": "success",
+          "data": {
+            "connectedCalendars": [
+              { "integration": { "type": "google_calendar" }, "credentialId": 1 }
+            ],
+            "destinationCalendar": { "id": 1, "integration": "google_calendar", "externalId": "test@test.com" }
+          }
+        }
+      }
+    },
+    {
+      "name": "cal: conferencing",
+      "request": {
+        "method": "GET",
+        "urlPath": "/cal/conferencing",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer 1234567890" }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "status": "success",
+          "data": [
+            { "id": 1, "type": "google_video", "userId": 1234567, "invalid": false },
+            { "id": 2, "type": "zoom_video", "userId": 1234567, "invalid": false }
+          ]
+        }
+      }
+    }
+  ]
+}

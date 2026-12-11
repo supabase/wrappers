@@ -199,6 +199,10 @@ docker compose -f .ci/docker-compose-wasm.yaml up -d
 cargo pgrx test --features "wasm_fdw pg15"
 ```
 
+Some FDWs have WireMock-based mock tests in `tests/mock.rs` of their crate, which `cargo pgrx test`
+doesn't run. See "Mock tests" in `docs/contributing/core.md` for how to run them and how to add them
+for another FDW.
+
 ### Code Quality
 
 ```bash

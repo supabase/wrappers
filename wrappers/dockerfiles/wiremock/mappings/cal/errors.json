@@ -1,0 +1,149 @@
+{
+  "mappings": [
+    {
+      "name": "cal error: invalid API key",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/cal/.*",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer error-401" }
+        }
+      },
+      "response": {
+        "status": 401,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "status": "error",
+          "timestamp": "2024-12-12T10:00:00.000Z",
+          "error": {
+            "code": "UnauthorizedException",
+            "message": "CustomThrottlerGuard - Invalid API Key",
+            "details": {
+              "message": "CustomThrottlerGuard - Invalid API Key",
+              "error": "Unauthorized",
+              "statusCode": 401
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "cal error: server error",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/cal/.*",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer error-500" }
+        }
+      },
+      "response": {
+        "status": 500,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "status": "error",
+          "timestamp": "2024-12-12T10:00:00.000Z",
+          "error": {
+            "code": "InternalServerErrorException",
+            "message": "Internal server error",
+            "details": {
+              "message": "Internal server error",
+              "error": "Internal Server Error",
+              "statusCode": 500
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "cal error: booking rejected",
+      "request": {
+        "method": "POST",
+        "urlPath": "/cal/bookings",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer error-400" }
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "statusCode": 400,
+          "message": "email_domain_cannot_receive_mail",
+          "status": "error",
+          "timestamp": "2024-12-12T10:00:00.000Z",
+          "path": "/v2/bookings",
+          "error": {
+            "code": "HttpError",
+            "message": "This email address cannot receive mail. Please use a valid email.",
+            "details": {
+              "message": "This email address cannot receive mail. Please use a valid email.",
+              "error": "Bad Request",
+              "statusCode": 400
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "cal error: HTML error page from a proxy",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/cal/.*",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer error-html" }
+        }
+      },
+      "response": {
+        "status": 502,
+        "headers": { "Content-Type": "text/html" },
+        "body": "<html><body><h1>502 Bad Gateway</h1></body></html>"
+      }
+    },
+    {
+      "name": "cal error: 410 with an empty body",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/cal/.*",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer error-empty" }
+        }
+      },
+      "response": {
+        "status": 410
+      }
+    },
+    {
+      "name": "cal error: 200 without a data field",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/cal/.*",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer no-data" }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": { "status": "success" }
+      }
+    },
+    {
+      "name": "cal error: profile without email",
+      "request": {
+        "method": "GET",
+        "urlPath": "/cal/me",
+        "headers": {
+          "Authorization": { "equalTo": "Bearer missing-field" }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": {
+          "status": "success",
+          "data": { "id": 1234567, "username": "test" }
+        }
+      }
+    }
+  ]
+}

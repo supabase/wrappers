@@ -1,5 +1,10 @@
+include:
+  - docker-compose-wiremock.yaml
+
 services:
 
+  # Legacy Python mock server. Remove this service (and dockerfiles/wasm/)
+  # once all Wasm FDW mock tests are converted to WireMock.
   wasm:
     container_name: wasm-local
     build:
