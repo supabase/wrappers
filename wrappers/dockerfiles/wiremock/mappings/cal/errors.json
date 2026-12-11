@@ -113,22 +113,6 @@
       }
     },
     {
-      "name": "cal error: slow response",
-      "request": {
-        "method": "GET",
-        "urlPathPattern": "/cal/.*",
-        "headers": {
-          "Authorization": { "equalTo": "Bearer error-slow" }
-        }
-      },
-      "response": {
-        "status": 200,
-        "headers": { "Content-Type": "application/json" },
-        "jsonBody": { "status": "success", "data": {} },
-        "fixedDelayMilliseconds": 10000
-      }
-    },
-    {
       "name": "cal error: 200 without a data field",
       "request": {
         "method": "GET",

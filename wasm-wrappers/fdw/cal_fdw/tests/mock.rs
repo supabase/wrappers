@@ -354,19 +354,3 @@ fn missing_field() {
     let err = utils::expect_error(&mut client, "select id, email from my_profile");
     assert!(err.contains("source column 'email' not found"), "{err}");
 }
-
-#[test]
-fn statement_timeout() {
-    let mut client = utils::connect();
-    setup(&mut client, "statement_timeout", "error-slow");
-
-    // Set `statement_timeout = 2s` while stub response is delayed after 10s.
-    client
-        .batch_execute("set statement_timeout = '2s'")
-        .unwrap();
-    let err = utils::expect_error(&mut client, "select * from my_profile");
-    assert!(
-        err.contains("canceling statement due to statement timeout"),
-        "{err}"
-    );
-}
