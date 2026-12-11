@@ -46,6 +46,7 @@ pub mod pg_test {
     }
 
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        vec![]
+        // Allow `prepare transaction` in tests
+        vec!["max_prepared_transactions = 10"]
     }
 }

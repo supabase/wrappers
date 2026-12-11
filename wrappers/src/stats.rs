@@ -2,8 +2,11 @@
 //! This module provides functionality to track and report various metrics
 //! about FDW usage and performance.
 
-use pgrx::{JsonB, prelude::*};
-use std::fmt;
+use pgrx::{
+    JsonB, PgSubXactCallbackEvent, PgXactCallbackEvent, SubXactCallbackReceipt,
+    XactCallbackReceipt, prelude::*, register_subxact_callback, register_xact_callback,
+};
+use std::{cell::RefCell, collections::HashMap, fmt};
 use supabase_wrappers::prelude::report_warning;
 
 /// The name of the table storing FDW statistics
@@ -11,7 +14,7 @@ const WRAPPERS_STATS_TABLE_NAME: &str = "wrappers_fdw_stats";
 
 /// Metrics that can be collected for FDWs
 #[allow(dead_code)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub(crate) enum Metric {
     /// Number of times the FDW has been created
     CreateTimes,
@@ -37,22 +40,37 @@ impl fmt::Display for Metric {
     }
 }
 
-/// Returns the fully qualified name of the statistics table
-fn get_stats_table() -> Result<String, &'static str> {
-    let sql = format!(
-        "select b.nspname || '.{WRAPPERS_STATS_TABLE_NAME}'
-         from pg_catalog.pg_extension a join pg_namespace b on a.extnamespace = b.oid
-         where a.extname = 'wrappers'"
-    );
-
-    Spi::get_one(&sql)
-        .map_err(|_| "wrappers extension is not installed")?
-        .ok_or("fdw stats table is not created")
+#[derive(Default)]
+struct TxnStats {
+    // Metric pending stats
+    numeric: HashMap<Metric, i64>,
+    // Metadata changes
+    metadata: Option<Option<JsonB>>,
 }
 
-/// Checks if the current transaction is read-only
-fn is_txn_read_only() -> bool {
-    Spi::get_one("show transaction_read_only") == Ok(Some("on"))
+impl TxnStats {
+    fn merge(&mut self, child: TxnStats) {
+        for (metric, value) in child.numeric {
+            *self.numeric.entry(metric).or_insert(0) += value;
+        }
+        // Replace with child's metadata change completely
+        if child.metadata.is_some() {
+            self.metadata = child.metadata;
+        }
+    }
+}
+
+thread_local! {
+    static TXN_STATS: RefCell<Vec<HashMap<String, TxnStats>>> =
+        RefCell::new(vec![HashMap::new()]);
+    // Saved (sub)xact callbacks so we can drop them explicitly.
+    static TXN_CALLBACKS: RefCell<Option<TxnCallbacks>> = const { RefCell::new(None) };
+}
+
+/// Registered transaction and subtransaction callbacks.
+struct TxnCallbacks {
+    xact: Vec<XactCallbackReceipt>,
+    subxact: Vec<SubXactCallbackReceipt>,
 }
 
 /// Increments a specific metric for the given FDW
@@ -61,34 +79,47 @@ fn is_txn_read_only() -> bool {
 /// * `fdw_name` - Name of the FDW
 /// * `metric` - The metric to increment
 /// * `inc` - The increment value
-///
-/// # Note
-/// This function is a no-op in read-only transactions
 #[allow(dead_code)]
 pub(crate) fn inc_stats(fdw_name: &str, metric: Metric, inc: i64) {
-    if is_txn_read_only() {
-        return;
-    }
-
-    let stats_table = match get_stats_table() {
-        Ok(table) => table,
-        Err(e) => {
-            report_warning(format!("Failed to get stats table: {e}"));
-            return;
+    let txn_lvl = unsafe { pg_sys::GetCurrentTransactionNestLevel() } as usize;
+    TXN_STATS.with_borrow_mut(|txn_stats| {
+        // Grow the `txn_stats` stack to the current subtransaction level.
+        if txn_lvl > txn_stats.len() {
+            txn_stats.resize_with(txn_lvl, HashMap::new);
         }
-    };
+        debug_assert_eq!(txn_stats.len(), txn_lvl);
+        let fdw_txn_stats = txn_stats
+            .last_mut()
+            .unwrap()
+            .entry(fdw_name.to_string())
+            .or_default();
+        *fdw_txn_stats.numeric.entry(metric).or_insert(0) += inc;
+    });
+    register_txn_callbacks();
+}
 
-    let sql = format!(
-        "insert into {stats_table} as s (fdw_name, {metric}) values($1, $2)
-         on conflict(fdw_name)
-         do update set
-            {metric} = coalesce(s.{metric}, 0) + excluded.{metric},
-            updated_at = timezone('utc'::text, now())"
-    );
-
-    if let Err(e) = Spi::run_with_args(&sql, &[fdw_name.into(), inc.into()]) {
-        report_warning(format!("Failed to increment stats: {e}"));
-    }
+/// Sets metadata for the specified FDW
+///
+/// # Arguments
+/// * `fdw_name` - Name of the FDW
+/// * `metadata` - JSON metadata to associate with the FDW
+#[allow(dead_code)]
+pub(crate) fn set_metadata(fdw_name: &str, metadata: Option<JsonB>) {
+    let txn_lvl = unsafe { pg_sys::GetCurrentTransactionNestLevel() } as usize;
+    TXN_STATS.with_borrow_mut(|txn_stats| {
+        // Grow the `txn_stats` stack to the current subtransaction level.
+        if txn_lvl > txn_stats.len() {
+            txn_stats.resize_with(txn_lvl, HashMap::new);
+        }
+        debug_assert_eq!(txn_stats.len(), txn_lvl);
+        txn_stats
+            .last_mut()
+            .unwrap()
+            .entry(fdw_name.to_string())
+            .or_default()
+            .metadata = Some(metadata);
+    });
+    register_txn_callbacks();
 }
 
 /// Retrieves metadata for the specified FDW
@@ -100,6 +131,27 @@ pub(crate) fn inc_stats(fdw_name: &str, metric: Metric, inc: i64) {
 /// Optional JSON metadata associated with the FDW
 #[allow(dead_code)]
 pub(crate) fn get_metadata(fdw_name: &str) -> Option<JsonB> {
+    let metadata = TXN_STATS.with_borrow(|txn_stats| {
+        for txn_stats_lvl in txn_stats.iter().rev() {
+            let Some(fdw_txn_stats) = txn_stats_lvl.get(fdw_name) else {
+                continue;
+            };
+            match &fdw_txn_stats.metadata {
+                // Metadata was not changed at this level, check the outer one.
+                None => continue,
+                // Metadata was set to NULL.
+                Some(None) => return Some(None),
+                // Metadata was set to new value.
+                Some(Some(j)) => return Some(Some(JsonB(j.0.clone()))),
+            }
+        }
+        None
+    });
+
+    if let Some(value) = metadata {
+        return value;
+    }
+
     let stats_table = match get_stats_table() {
         Ok(table) => table,
         Err(e) => {
@@ -119,19 +171,98 @@ pub(crate) fn get_metadata(fdw_name: &str) -> Option<JsonB> {
     }
 }
 
-/// Sets metadata for the specified FDW
-///
-/// # Arguments
-/// * `fdw_name` - Name of the FDW
-/// * `metadata` - JSON metadata to associate with the FDW
-///
-/// # Note
-/// This function is a no-op in read-only transactions
-#[allow(dead_code)]
-pub(crate) fn set_metadata(fdw_name: &str, metadata: Option<JsonB>) {
-    if is_txn_read_only() {
+/// Registers the transaction and subtransaction callbacks, once per transaction.
+fn register_txn_callbacks() {
+    // Callbacks already registered, do nothing
+    if TXN_CALLBACKS.with_borrow(Option::is_some) {
         return;
     }
+
+    let flush_on_commit = || {
+        flush_txn_stats();
+        unregister_txn_callbacks();
+    };
+
+    let drop_txn_stats = || {
+        TXN_STATS.replace(vec![HashMap::new()]);
+        unregister_txn_callbacks();
+    };
+
+    let start_subxact_level = |_, _| {
+        let txn_lvl = unsafe { pg_sys::GetCurrentTransactionNestLevel() } as usize;
+        TXN_STATS.with_borrow_mut(|txn_stats| {
+            debug_assert_eq!(txn_stats.len() + 1, txn_lvl);
+            txn_stats.resize_with(txn_lvl, HashMap::new);
+        });
+    };
+
+    let merge_subxact_level = |_, _| {
+        let txn_lvl = unsafe { pg_sys::GetCurrentTransactionNestLevel() } as usize;
+        TXN_STATS.with_borrow_mut(|txn_stats| {
+            debug_assert_eq!(txn_stats.len(), txn_lvl);
+            let child = txn_stats.pop().unwrap();
+            let parent = txn_stats.last_mut().unwrap();
+            for (fdw_name, child_stats) in child {
+                parent.entry(fdw_name).or_default().merge(child_stats);
+            }
+        });
+    };
+
+    let drop_subxact_level = |_, _| {
+        let txn_lvl = unsafe { pg_sys::GetCurrentTransactionNestLevel() } as usize;
+        TXN_STATS.with_borrow_mut(|txn_stats| {
+            debug_assert_eq!(txn_stats.len(), txn_lvl);
+            txn_stats.pop();
+        })
+    };
+
+    let callbacks = TxnCallbacks {
+        xact: vec![
+            register_xact_callback(PgXactCallbackEvent::PreCommit, flush_on_commit),
+            // Prepared transactions can't be handled, so their stats are dropped.
+            register_xact_callback(PgXactCallbackEvent::PrePrepare, drop_txn_stats),
+            register_xact_callback(PgXactCallbackEvent::Abort, drop_txn_stats),
+        ],
+        subxact: vec![
+            register_subxact_callback(PgSubXactCallbackEvent::StartSub, start_subxact_level),
+            register_subxact_callback(PgSubXactCallbackEvent::CommitSub, merge_subxact_level),
+            register_subxact_callback(PgSubXactCallbackEvent::AbortSub, drop_subxact_level),
+        ],
+    };
+
+    TXN_CALLBACKS.set(Some(callbacks));
+}
+
+/// Explicitly unregisters the transaction callbacks.
+fn unregister_txn_callbacks() {
+    if let Some(callbacks) = TXN_CALLBACKS.take() {
+        callbacks
+            .xact
+            .into_iter()
+            .for_each(XactCallbackReceipt::unregister_callback);
+        callbacks
+            .subxact
+            .into_iter()
+            .for_each(SubXactCallbackReceipt::unregister_callback);
+    }
+}
+
+/// Writes the buffered stats during the transaction (counters and metadata) to the table.
+fn flush_txn_stats() {
+    let _snapshot = SnapshotGuard::new();
+
+    let txn_stats = TXN_STATS.replace(vec![HashMap::new()]);
+
+    let top_txn_stats = txn_stats.into_iter().next().unwrap_or_default();
+
+    let mut top_txn_stats_vec: Vec<(String, TxnStats)> = top_txn_stats.into_iter().collect();
+
+    if top_txn_stats_vec.is_empty() || is_txn_read_only() {
+        return;
+    }
+
+    // Sort by FDW name so we iterate stats in same order from all backends.
+    top_txn_stats_vec.sort_by(|a, b| a.0.cmp(&b.0));
 
     let stats_table = match get_stats_table() {
         Ok(table) => table,
@@ -141,15 +272,450 @@ pub(crate) fn set_metadata(fdw_name: &str, metadata: Option<JsonB>) {
         }
     };
 
+    for (fdw_name, fdw_txn_stats) in top_txn_stats_vec {
+        for (metric, value) in fdw_txn_stats.numeric {
+            let sql = format!(
+                "insert into {stats_table} as s (fdw_name, {metric}) values($1, $2)
+            on conflict(fdw_name)
+            do update set
+                {metric} = coalesce(s.{metric}, 0) + excluded.{metric},
+                updated_at = timezone('utc'::text, now())"
+            );
+            if let Err(e) = Spi::run_with_args(&sql, &[fdw_name.as_str().into(), value.into()]) {
+                report_warning(format!("Failed to increment stats: {e}"));
+            }
+        }
+
+        if let Some(metadata) = fdw_txn_stats.metadata {
+            let sql = format!(
+                "insert into {stats_table} as s (fdw_name, metadata) values($1, $2)
+                on conflict(fdw_name)
+                do update set
+                    metadata = $2,
+                    updated_at = timezone('utc'::text, now())"
+            );
+            if let Err(err) = Spi::run_with_args(&sql, &[fdw_name.as_str().into(), metadata.into()])
+            {
+                report_warning(format!("Failed to set metadata: {err}"));
+            }
+        }
+    }
+}
+
+/// RAII guard that keeps a snapshot active for SPI calls.
+struct SnapshotGuard;
+
+impl SnapshotGuard {
+    fn new() -> Self {
+        unsafe { pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot()) };
+        Self
+    }
+}
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        unsafe { pg_sys::PopActiveSnapshot() };
+    }
+}
+
+/// Returns the fully qualified name of the statistics table
+fn get_stats_table() -> Result<String, &'static str> {
     let sql = format!(
-        "insert into {stats_table} as s (fdw_name, metadata) values($1, $2)
-         on conflict(fdw_name)
-         do update set
-            metadata = $2,
-            updated_at = timezone('utc'::text, now())"
+        "select b.nspname || '.{WRAPPERS_STATS_TABLE_NAME}'
+         from pg_catalog.pg_extension a join pg_namespace b on a.extnamespace = b.oid
+         where a.extname = 'wrappers'"
     );
 
-    if let Err(err) = Spi::run_with_args(&sql, &[fdw_name.into(), metadata.into()]) {
-        report_warning(format!("Failed to set metadata: {err}"));
+    Spi::get_one(&sql)
+        .map_err(|_| "wrappers extension is not installed")?
+        .ok_or("fdw stats table is not created")
+}
+
+/// Checks if the current transaction is read-only
+fn is_txn_read_only() -> bool {
+    Spi::get_one("show transaction_read_only") == Ok(Some("on"))
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod tests {
+    use super::{Metric, get_metadata, inc_stats, set_metadata};
+    use pgrx::{JsonB, pg_extern, pg_test};
+
+    /// SQL function that calls `inc_stats`, so `txn_tests` can call it from a client session.
+    #[pg_extern]
+    fn _test_inc_stats(fdw_name: &str, metric: &str, inc: i64) {
+        let metric = match metric {
+            "create_times" => Metric::CreateTimes,
+            "rows_in" => Metric::RowsIn,
+            "rows_out" => Metric::RowsOut,
+            "bytes_in" => Metric::BytesIn,
+            "bytes_out" => Metric::BytesOut,
+            _ => panic!("unknown metric {metric}"),
+        };
+        inc_stats(fdw_name, metric, inc);
+    }
+
+    /// SQL function that calls `set_metadata`, so `txn_tests` can call it from a client session.
+    #[pg_extern]
+    fn _test_set_metadata(fdw_name: &str, metadata: Option<JsonB>) {
+        set_metadata(fdw_name, metadata);
+    }
+
+    /// SQL function that calls `get_metadata`, so `txn_tests` can call it from a client session.
+    #[pg_extern]
+    fn _test_get_metadata(fdw_name: &str) -> Option<JsonB> {
+        get_metadata(fdw_name)
+    }
+
+    /// Empty test used to start the pgrx test instance, see `txn_tests::session`.
+    #[pg_test]
+    fn stats_empty_test() {}
+}
+
+#[cfg(test)]
+mod txn_tests {
+    use postgres::Client;
+
+    /// Opens a new session backend
+    fn session() -> Client {
+        pgrx_tests::run_test(
+            "stats_empty_test",
+            None,
+            crate::pg_test::postgresql_conf_options(),
+        )
+        .unwrap();
+        pgrx_tests::client().unwrap().0
+    }
+
+    /// Helper function to increments the metric.
+    fn inc(client: &mut Client, fdw: &str, metric: &str, n: i64) {
+        client
+            .execute(
+                "select tests._test_inc_stats($1, $2, $3)",
+                &[&fdw, &metric, &n],
+            )
+            .unwrap();
+    }
+
+    /// Helper function to sets the metadata, `None` for NULL.
+    fn set_metadata(client: &mut Client, fdw: &str, metadata: Option<&str>) {
+        client
+            .execute(
+                "select tests._test_set_metadata($1, $2::text::jsonb)",
+                &[&fdw, &metadata],
+            )
+            .unwrap();
+    }
+
+    /// Reads the metadata.
+    fn get_metadata(client: &mut Client, fdw: &str) -> Option<String> {
+        client
+            .query_one("select tests._test_get_metadata($1)::text", &[&fdw])
+            .unwrap()
+            .get(0)
+    }
+
+    /// Reads the value of a metric.
+    fn fdw_stat_for_metric(fdw: &str, column: &str) -> Option<i64> {
+        session()
+            .query_opt(
+                &format!("select {column} from wrappers_fdw_stats where fdw_name = $1"),
+                &[&fdw],
+            )
+            .unwrap()
+            .and_then(|row| row.get(0))
+    }
+
+    #[test]
+    fn stats_commit_adds_and_rollback_discards() {
+        let fdw = "commit";
+        let mut client = session();
+
+        client.batch_execute("begin").unwrap();
+        inc(&mut client, fdw, "rows_in", 5);
+        inc(&mut client, fdw, "rows_in", 2);
+        inc(&mut client, fdw, "bytes_in", 10);
+        client.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(7));
+        assert_eq!(fdw_stat_for_metric(fdw, "bytes_in"), Some(10));
+
+        client.batch_execute("begin").unwrap();
+        inc(&mut client, fdw, "rows_in", 100);
+        client.batch_execute("rollback").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(7));
+
+        client.batch_execute("begin").unwrap();
+        inc(&mut client, fdw, "rows_in", 1);
+        client.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(8));
+    }
+
+    #[test]
+    fn stats_autocommit_statement() {
+        let fdw = "autocommit";
+        let mut client = session();
+
+        inc(&mut client, fdw, "rows_out", 3);
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_out"), Some(3));
+    }
+
+    #[test]
+    fn stats_read_only_transaction_writes_nothing() {
+        let fdw = "read_only";
+        let mut client = session();
+
+        client.batch_execute("begin read only").unwrap();
+        inc(&mut client, fdw, "rows_in", 5);
+        client.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), None);
+
+        // Skipping the write must not stop later transactions from writing
+        inc(&mut client, fdw, "rows_in", 3);
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(3));
+    }
+
+    #[test]
+    fn stats_metadata_commit_and_rollback() {
+        let fdw = "metadata";
+        let mut client = session();
+
+        set_metadata(&mut client, fdw, Some("{\"x\": 1}"));
+
+        assert_eq!(
+            get_metadata(&mut client, fdw).as_deref(),
+            Some("{\"x\": 1}")
+        );
+
+        client.batch_execute("begin").unwrap();
+        set_metadata(&mut client, fdw, Some("{\"y\": 2}"));
+        client.batch_execute("rollback").unwrap();
+
+        assert_eq!(
+            get_metadata(&mut client, fdw).as_deref(),
+            Some("{\"x\": 1}")
+        );
+
+        // Commit stores a NULL metadata too
+        set_metadata(&mut client, fdw, None);
+
+        assert_eq!(get_metadata(&mut client, fdw), None);
+    }
+
+    /// Metadata set in a transaction is visible to later reads in the same
+    /// transaction, including NULL, hiding the committed table value.
+    #[test]
+    fn stats_metadata_read_your_writes() {
+        let fdw = "read_your_writes";
+        let mut client = session();
+
+        set_metadata(&mut client, fdw, Some("{\"x\": 1}"));
+
+        client.batch_execute("begin").unwrap();
+        set_metadata(&mut client, fdw, Some("{\"y\": 2}"));
+
+        assert_eq!(
+            get_metadata(&mut client, fdw).as_deref(),
+            Some("{\"y\": 2}")
+        );
+
+        set_metadata(&mut client, fdw, None);
+        assert_eq!(get_metadata(&mut client, fdw), None);
+
+        client.batch_execute("rollback").unwrap();
+
+        assert_eq!(
+            get_metadata(&mut client, fdw).as_deref(),
+            Some("{\"x\": 1}")
+        );
+    }
+
+    /// Releasing a savepoint merges its stats into the parent transaction,
+    /// rolling back to it discards only its own.
+    #[test]
+    fn stats_savepoint_release_and_rollback_to() {
+        let fdw = "savepoint";
+        let mut client = session();
+
+        client.batch_execute("begin").unwrap();
+        inc(&mut client, fdw, "rows_in", 1);
+        client.batch_execute("savepoint s1").unwrap();
+        inc(&mut client, fdw, "rows_in", 10);
+        client.batch_execute("release s1").unwrap();
+        inc(&mut client, fdw, "rows_in", 100);
+        client.batch_execute("savepoint s2").unwrap();
+        inc(&mut client, fdw, "rows_in", 1000);
+        client.batch_execute("rollback to s2").unwrap();
+        client.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(111));
+    }
+
+    /// The first stats of a transaction can be recorded inside a nested
+    /// savepoint, and a nested savepoint released with its parent still
+    /// reaches the top level.
+    #[test]
+    fn stats_nested_savepoints() {
+        let fdw = "nested";
+        let mut client = session();
+
+        client.batch_execute("begin").unwrap();
+        client.batch_execute("savepoint a").unwrap();
+        // First stats of the transaction, recorded two levels down
+        client.batch_execute("savepoint b").unwrap();
+        inc(&mut client, fdw, "rows_in", 1);
+        client.batch_execute("rollback to b").unwrap();
+        inc(&mut client, fdw, "rows_in", 10);
+        client.batch_execute("release a").unwrap();
+        client.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(10));
+    }
+
+    /// A rolled back savepoint with the only stats of the transaction writes
+    /// nothing, and the session still records stats afterwards.
+    #[test]
+    fn stats_rolled_back_savepoint_writes_nothing() {
+        let fdw = "savepoint_only";
+        let mut client = session();
+
+        client.batch_execute("begin").unwrap();
+        client.batch_execute("savepoint s").unwrap();
+        inc(&mut client, fdw, "rows_in", 5);
+        client.batch_execute("rollback to s").unwrap();
+        client.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), None);
+
+        inc(&mut client, fdw, "rows_in", 2);
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(2));
+    }
+
+    /// Metadata set in a savepoint replaces the parent's when released and
+    /// is dropped when rolled back, including NULL.
+    #[test]
+    fn stats_metadata_savepoints() {
+        let fdw = "metadata_savepoint";
+        let mut client = session();
+
+        client.batch_execute("begin").unwrap();
+        set_metadata(&mut client, fdw, Some("{\"a\": 1}"));
+
+        client.batch_execute("savepoint s1").unwrap();
+        set_metadata(&mut client, fdw, Some("{\"b\": 2}"));
+
+        assert_eq!(
+            get_metadata(&mut client, fdw).as_deref(),
+            Some("{\"b\": 2}")
+        );
+
+        client.batch_execute("rollback to s1").unwrap();
+
+        assert_eq!(
+            get_metadata(&mut client, fdw).as_deref(),
+            Some("{\"a\": 1}")
+        );
+
+        client.batch_execute("savepoint s2").unwrap();
+        set_metadata(&mut client, fdw, None);
+        client.batch_execute("release s2").unwrap();
+
+        assert_eq!(get_metadata(&mut client, fdw), None);
+
+        client.batch_execute("commit").unwrap();
+
+        assert_eq!(get_metadata(&mut client, fdw), None);
+    }
+
+    /// Stats are written only at commit: other sessions don't see pending ones.
+    #[test]
+    fn stats_are_written_at_commit() {
+        let fdw = "deferred";
+        let mut a = session();
+
+        inc(&mut a, fdw, "rows_in", 1);
+
+        a.batch_execute("begin").unwrap();
+        inc(&mut a, fdw, "rows_in", 5);
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(1));
+
+        a.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(6));
+    }
+
+    /// A session with stats pending in an open transaction must not block other
+    /// sessions updating the same FDW's stats.
+    #[test]
+    fn stats_inc_does_not_block_other_sessions() {
+        let fdw = "lock_inc";
+        let mut a = session();
+        let mut b = session();
+
+        a.batch_execute("begin").unwrap();
+        inc(&mut a, fdw, "rows_in", 1);
+
+        b.batch_execute("set lock_timeout = '1s'").unwrap();
+        inc(&mut b, fdw, "rows_in", 2);
+
+        a.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(3));
+    }
+
+    /// Same as `stats_inc_does_not_block_other_sessions`, for metadata.
+    #[test]
+    fn stats_set_metadata_does_not_block_other_sessions() {
+        let fdw = "lock_metadata";
+        let mut a = session();
+        let mut b = session();
+
+        a.batch_execute("begin").unwrap();
+        set_metadata(&mut a, fdw, Some("{\"a\": 1}"));
+
+        b.batch_execute("set lock_timeout = '1s'").unwrap();
+        set_metadata(&mut b, fdw, Some("{\"b\": 2}"));
+
+        a.batch_execute("commit").unwrap();
+
+        assert_eq!(get_metadata(&mut b, fdw).as_deref(), Some("{\"a\": 1}"));
+    }
+
+    /// A prepared transaction's stats are dropped, and the transaction right
+    /// after it in the same session still records stats correctly through
+    /// savepoints.
+    #[test]
+    fn stats_prepared_transaction() {
+        let fdw = "prepared";
+        let mut client = session();
+
+        client.batch_execute("begin").unwrap();
+        inc(&mut client, fdw, "rows_in", 1);
+        client
+            .batch_execute("prepare transaction 'stats_prepared'")
+            .unwrap();
+
+        client.batch_execute("begin").unwrap();
+        inc(&mut client, fdw, "rows_in", 10);
+        client.batch_execute("savepoint s").unwrap();
+        inc(&mut client, fdw, "rows_in", 100);
+        client.batch_execute("release s").unwrap();
+        client.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(110));
+
+        client
+            .batch_execute("commit prepared 'stats_prepared'")
+            .unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(110));
     }
 }
