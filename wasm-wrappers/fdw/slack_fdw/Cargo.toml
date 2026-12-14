@@ -23,3 +23,7 @@ crate-type = ["cdylib"]
 wit-bindgen-rt = "0.41.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[dev-dependencies]
+postgres = "0.19"
+ureq = { version = "3", default-features = false }
