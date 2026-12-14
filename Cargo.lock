@@ -8255,7 +8255,7 @@ checksum = "7a2ae44ef20feb57a68b23d846850f861394c2e02dc425a50098ae8c90267589"
 
 [[package]]
 name = "slack_fdw"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "postgres",
  "serde 1.0.228",

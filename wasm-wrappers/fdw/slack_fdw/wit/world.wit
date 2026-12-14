@@ -1,4 +1,4 @@
-package supabase:slack-fdw@0.2.0;
+package supabase:slack-fdw@0.2.1;
 
 world slack {
     import supabase:wrappers/http@0.2.0;
