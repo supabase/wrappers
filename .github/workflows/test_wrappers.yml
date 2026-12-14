@@ -39,7 +39,7 @@ jobs:
           fi
           CHANGED=$(git diff --name-only "$BASE" "$HEAD")
           echo "native=$(echo "$CHANGED" | grep -qE '^(wrappers/|supabase-wrappers/|supabase-wrappers-macros/|\.github/workflows/test_wrappers\.yml)' && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          echo "wasm=$(echo "$CHANGED" | grep -qE '^(wasm-wrappers/|supabase-wrappers/|wrappers/src/fdw/wasm_fdw/|\.github/workflows/test_wrappers\.yml)' && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "wasm=$(echo "$CHANGED" | grep -qE '^(wasm-wrappers/|supabase-wrappers/|wrappers/src/fdw/wasm_fdw/|wrappers/\.ci/docker-compose-(wasm|wiremock)\.yaml|wrappers/dockerfiles/wasm/|wrappers/dockerfiles/wiremock/|wrappers/tests/utils/|\.github/workflows/test_wrappers\.yml)' && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   # =============================================================
   # Native wrappers test
@@ -120,7 +120,7 @@ jobs:
 
       - name: Build docker images
         run: |
-          docker compose -f wrappers/.ci/docker-compose-wasm.yaml up -d
+          docker compose -f wrappers/.ci/docker-compose-wasm.yaml up -d --wait
 
       - uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
@@ -160,6 +160,20 @@ jobs:
 
       - name: Perform test
         run: cd wrappers && cargo pgrx test --features "wasm_fdw pg15"
+
+      # Runs tests/mock.rs of every crate in WASM_PKGS that has one.
+      - name: Run Wasm FDW mock tests
+        run: |
+          (cd wrappers && cargo pgrx install --features "wasm_fdw pg15" \
+             --pg-config /usr/lib/postgresql/15/bin/pg_config)
+          (cd wrappers && cargo pgrx start pg15)
+          export WRAPPERS_MOCK_DB_CONNECTION_INFO="host=localhost port=28815 user=$(whoami) dbname=postgres"
+          export WIREMOCK_URI="http://localhost:8097"
+          for pkg in ${WASM_PKGS//-p /}; do
+            [ -f "wasm-wrappers/fdw/$pkg/tests/mock.rs" ] || continue
+            curl -fsS -X POST "$WIREMOCK_URI/__admin/reset"
+            cargo test -p "$pkg" --test mock
+          done
 
   # =============================================================
   # Extension upgrade test
