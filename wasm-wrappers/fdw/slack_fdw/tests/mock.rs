@@ -194,3 +194,77 @@ fn select_team_info_subset() {
         [Some("acme.com".to_owned())]
     );
 }
+
+// --- HTTP errors and unexpected responses (errors.json) ---
+
+#[test]
+fn slack_api_error() {
+    let mut client = utils::connect();
+    setup(&mut client, "slack_api_error", "xoxb-error-invalid-auth");
+
+    let err = utils::expect_error(&mut client, "select id from channels");
+    assert!(err.contains("Slack API error: invalid_auth"), "{err}");
+}
+
+#[test]
+fn unauthorized() {
+    let mut client = utils::connect();
+    setup(&mut client, "unauthorized", "xoxb-error-401");
+
+    let err = utils::expect_error(&mut client, "select id from channels");
+    assert!(err.contains("HTTP status error (401"), "{err}");
+}
+
+#[test]
+fn server_error() {
+    let mut client = utils::connect();
+    setup(&mut client, "server_error", "xoxb-error-500");
+
+    // Host retries 5xx 3 times, so this takes a few seconds
+    let err = utils::expect_error(&mut client, "select id from channels");
+    assert!(err.contains("HTTP status error (500"), "{err}");
+}
+
+#[test]
+fn non_json_body() {
+    let mut client = utils::connect();
+    setup(&mut client, "non_json_body", "xoxb-error-bad-json");
+
+    let err = utils::expect_error(&mut client, "select id from channels");
+    assert!(err.contains("expected value"), "{err}");
+}
+
+#[test]
+fn response_without_data() {
+    let mut client = utils::connect();
+    setup(&mut client, "response_without_data", "xoxb-error-no-data");
+
+    let err = utils::expect_error(&mut client, "select id from channels");
+    assert!(
+        err.contains("Failed to parse channels from response"),
+        "{err}"
+    );
+}
+
+// --- option errors (no stub needed) ---
+
+#[test]
+fn invalid_token_format() {
+    let mut client = utils::connect();
+    setup(&mut client, "invalid_token_format", "not-a-slack-token");
+
+    let err = utils::expect_error(&mut client, "select id from channels");
+    assert!(err.contains("Invalid api_token format"), "{err}");
+}
+
+#[test]
+fn messages_without_channel() {
+    let mut client = utils::connect();
+    setup(&mut client, "messages_without_channel", SLACK_API_TOKEN);
+
+    let err = utils::expect_error(&mut client, "select ts from messages");
+    assert!(
+        err.contains("channel_id is required for querying messages"),
+        "{err}"
+    );
+}

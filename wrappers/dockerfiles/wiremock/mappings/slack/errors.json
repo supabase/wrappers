@@ -1,0 +1,110 @@
+{
+  "mappings": [
+    {
+      "name": "slack error: invalid auth",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/slack/.*",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-error-invalid-auth"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "ok": false,
+          "error": "invalid_auth"
+        }
+      }
+    },
+    {
+      "name": "slack error: unauthorized",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/slack/.*",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-error-401"
+          }
+        }
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "ok": false,
+          "error": "not_authed"
+        }
+      }
+    },
+    {
+      "name": "slack error: server error",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/slack/.*",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-error-500"
+          }
+        }
+      },
+      "response": {
+        "status": 500,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "ok": false,
+          "error": "internal_error"
+        }
+      }
+    },
+    {
+      "name": "slack error: non-JSON body",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/slack/.*",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-error-bad-json"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "text/html"
+        },
+        "body": "<html>bad gateway</html>"
+      }
+    },
+    {
+      "name": "slack error: response without data",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/slack/.*",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-error-no-data"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "ok": true
+        }
+      }
+    }
+  ]
+}
