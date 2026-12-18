@@ -276,6 +276,7 @@ mod tests {
     struct CacheTestFdw {
         iter_done: bool,
         tgt_cols: Vec<Column>,
+        observed_param: Option<Option<i64>>,
     }
 
     enum CacheTestFdwError {}
@@ -292,6 +293,7 @@ mod tests {
             Ok(Self {
                 iter_done: false,
                 tgt_cols: Vec::new(),
+                observed_param: None,
             })
         }
 
@@ -311,7 +313,7 @@ mod tests {
 
         fn begin_scan(
             &mut self,
-            _quals: &[Qual],
+            quals: &[Qual],
             columns: &[Column],
             _sorts: &[Sort],
             _limit: &Option<Limit>,
@@ -319,6 +321,14 @@ mod tests {
         ) -> Result<(), CacheTestFdwError> {
             self.iter_done = false;
             self.tgt_cols = columns.to_vec();
+            self.observed_param = quals
+                .iter()
+                .find_map(|qual| qual.param.as_ref())
+                .map(|param| match param.eval_value.lock().unwrap().as_ref() {
+                    Some(Value::Cell(Cell::I64(value))) => Some(*value),
+                    None => None,
+                    Some(value) => panic!("expected a bigint parameter, got {value:?}"),
+                });
             Ok(())
         }
 
@@ -330,9 +340,17 @@ mod tests {
             for col in &self.tgt_cols {
                 if col.name == "id" {
                     row.push("id", Some(Cell::I64(1)));
+                } else if col.name == "observed_param" {
+                    let value = self.observed_param.expect("expected a parameter qual");
+                    row.push("observed_param", value.map(Cell::I64));
                 }
             }
             Ok(Some(()))
+        }
+
+        fn re_scan(&mut self) -> Result<(), CacheTestFdwError> {
+            self.iter_done = false;
+            Ok(())
         }
 
         fn end_scan(&mut self) -> Result<(), CacheTestFdwError> {
@@ -394,6 +412,71 @@ mod tests {
                 3,
                 "expected new() to run exactly once per execution, never during planning"
             );
+        });
+    }
+
+    #[pg_test]
+    fn executor_parameter_refreshes_on_rescan() {
+        Spi::connect_mut(|c| {
+            c.update(
+                r#"create foreign data wrapper param_test_wrapper
+                       handler cache_test_fdw_handler validator cache_test_fdw_validator;
+                   create server param_test_server foreign data wrapper param_test_wrapper;
+                   create foreign table param_test_table (id bigint, observed_param bigint)
+                       server param_test_server;
+                   create function param_test_accept(bigint, bigint) returns boolean
+                       language plpgsql called on null input as $$ begin return true; end; $$;
+                   create operator <# (function = param_test_accept, leftarg = bigint, rightarg = bigint);
+                   set local plan_cache_mode = force_generic_plan;"#,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            // Check parameter values supplied by InitPlans across rescans.
+            // OFFSET 0 preserves the scalar subqueries, one for each foreign scan.
+            // The operator passes NULL inputs. An array containing NULL confirms
+            // the FDW emitted a row with that observation.
+            c.update(
+                r#"prepare param_test_q(bigint, bigint) as
+                   select (select array[observed_param] from param_test_table
+                           where id <# (select input.bound offset 0)) as observed,
+                          (select observed_param from param_test_table
+                           where id <# (select $2 + input.ord offset 0)) as independent
+                   from (values (1, $1), (2, $1), (3, null), (4, $1), (5, $2)) input(ord, bound)
+                   order by input.ord"#,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            for (first, last) in [(3, 7), (5, 2)] {
+                let rows: Vec<_> = c
+                    .select(&format!("execute param_test_q({first}, {last})"), None, &[])
+                    .unwrap()
+                    .map(|row| {
+                        (
+                            row.get_by_name::<Vec<Option<i64>>, _>("observed")
+                                .unwrap()
+                                .expect("expected a row from the foreign scan"),
+                            row.get_by_name::<i64, _>("independent").unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    rows,
+                    [
+                        (vec![Some(first)], Some(last + 1)),
+                        (vec![Some(first)], Some(last + 2)),
+                        (vec![None], Some(last + 3)),
+                        (vec![Some(first)], Some(last + 4)),
+                        (vec![Some(last)], Some(last + 5)),
+                    ],
+                    "wrong parameter observations for bindings ({first}, {last})"
+                );
+            }
+
+            c.update("deallocate param_test_q", None, &[]).unwrap();
         });
     }
 
