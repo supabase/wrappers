@@ -1,0 +1,215 @@
+{
+  "mappings": [
+    {
+      "name": "slack: conversations.list",
+      "request": {
+        "method": "GET",
+        "urlPath": "/slack/conversations.list",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-test"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "ok": true,
+          "channels": [
+            {
+              "id": "C001",
+              "name": "general",
+              "is_private": false,
+              "created": 1700000000,
+              "creator": "U001",
+              "is_archived": false
+            },
+            {
+              "id": "C002",
+              "name": "random",
+              "is_private": false,
+              "created": 1700000000,
+              "creator": "U001",
+              "is_archived": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "slack: conversations.history",
+      "request": {
+        "method": "GET",
+        "urlPath": "/slack/conversations.history",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-test"
+          }
+        },
+        "queryParameters": {
+          "channel": {
+            "equalTo": "C001"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "ok": true,
+          "messages": [
+            {
+              "ts": "1700000000.000100",
+              "user": "U001",
+              "text": "hello"
+            }
+          ],
+          "has_more": false
+        }
+      }
+    },
+    {
+      "name": "slack: users.list",
+      "request": {
+        "method": "GET",
+        "urlPath": "/slack/users.list",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-test"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "ok": true,
+          "members": [
+            {
+              "id": "U001",
+              "name": "alice",
+              "real_name": "Alice",
+              "is_bot": false,
+              "deleted": false,
+              "profile": {
+                "email": "alice@example.com"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "slack: usergroups.list",
+      "request": {
+        "method": "GET",
+        "urlPath": "/slack/usergroups.list",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-test"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "ok": true,
+          "usergroups": [
+            {
+              "id": "S001",
+              "team_id": "T001",
+              "name": "Admins",
+              "handle": "admins",
+              "date_create": 1700000000,
+              "date_update": 1700000000,
+              "created_by": "U001",
+              "users": [
+                "U001",
+                "U002"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "slack: files.list",
+      "request": {
+        "method": "GET",
+        "urlPath": "/slack/files.list",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-test"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "ok": true,
+          "files": [
+            {
+              "id": "F001",
+              "name": "a.txt",
+              "title": "A",
+              "mimetype": "text/plain",
+              "filetype": "text",
+              "size": 12,
+              "user": "U001",
+              "created": 1700000000,
+              "timestamp": 1700000000
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "slack: team.info",
+      "request": {
+        "method": "GET",
+        "urlPath": "/slack/team.info",
+        "headers": {
+          "Authorization": {
+            "equalTo": "Bearer xoxb-test"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "ok": true,
+          "team": {
+            "id": "T001",
+            "name": "Acme",
+            "domain": "acme",
+            "email_domain": "acme.com",
+            "icon": {
+              "image_34": "https://example.com/image_34.png",
+              "image_44": "https://example.com/image_44.png",
+              "image_68": "https://example.com/image_68.png",
+              "image_88": "https://example.com/image_88.png",
+              "image_102": "https://example.com/image_102.png",
+              "image_132": "https://example.com/image_132.png"
+            }
+          }
+        }
+      }
+    }
+  ]
+}
