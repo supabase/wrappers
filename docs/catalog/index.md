@@ -20,6 +20,7 @@ Each FDW documentation includes a detailed "Limitations" section that describes 
 | Clerk         |   ✅   |   ✅   |   ✅   |   ✅   |    ❌    |    ✅     |
 | ClickHouse    |   ✅   |   ✅   |   ✅   |   ✅   |    ❌    |    ✅     |
 | Cloudflare D1 |   ✅   |   ✅   |   ✅   |   ✅   |    ❌    |    ✅     |
+| CVE           |   ✅   |   ❌   |   ❌   |   ❌   |    ❌    |    ❌     |
 | DuckDB        |   ✅   |   ❌   |   ❌   |   ❌   |    ❌    |    ❌     |
 | DynamoDB      |   ✅   |   ✅   |   ✅   |   ✅   |    ❌    |    ❌     |
 | Firebase      |   ✅   |   ❌   |   ❌   |   ❌   |    ❌    |    ❌     |
@@ -55,6 +56,7 @@ See [Developing a Wasm Wrapper](../guides/create-wasm-wrapper.md) for instructio
 | Calendly      | [Supabase](https://supabase.com) | [Link](calendly.md)  | [Link](https://github.com/supabase/wrappers/tree/main/wasm-wrappers/fdw/calendly_fdw)  |
 | Clerk         | [Supabase](https://supabase.com) | [Link](clerk.md)     | [Link](https://github.com/supabase/wrappers/tree/main/wasm-wrappers/fdw/clerk_fdw)  |
 | Cloudflare D1 | [Supabase](https://supabase.com) | [Link](cfd1.md)      | [Link](https://github.com/supabase/wrappers/tree/main/wasm-wrappers/fdw/cfd1_fdw)      |
+| CVE           | [shivaraj-arch](https://github.com/shivaraj-arch) | [Link](cve.md)       | [Link](https://github.com/shivaraj-arch/cve-fdw)  |
 | Gravatar      | [Automattic](https://automattic.com) | [Link](gravatar.md)  | [Link](https://github.com/Automattic/gravatar-wasm-fdw)  |
 | HubSpot       | [Supabase](https://supabase.com) | [Link](hubspot.md)   | [Link](https://github.com/supabase/wrappers/tree/main/wasm-wrappers/fdw/hubspot_fdw)   |
 | Infura        | [Supabase](https://supabase.com) | [Link](infura.md)    | [Link](https://github.com/supabase/wrappers/tree/main/wasm-wrappers/fdw/infura_fdw)    |
