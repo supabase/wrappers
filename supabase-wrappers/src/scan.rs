@@ -822,7 +822,13 @@ pub(super) extern "C-unwind" fn get_foreign_rel_size<
             state.sorts = extract_sorts(root, baserel, foreigntableid);
 
             // extract limit
-            state.limit = extract_limit(root, baserel, foreigntableid);
+            state.limit = extract_limit(
+                root,
+                baserel,
+                foreigntableid,
+                state.quals.len(),
+                state.sorts.len(),
+            );
 
             // get foreign table options
             let ftable = pg_sys::GetForeignTable(foreigntableid);
