@@ -4,9 +4,10 @@
 
 use pgrx::{
     JsonB, PgSubXactCallbackEvent, PgXactCallbackEvent, SubXactCallbackReceipt,
-    XactCallbackReceipt, prelude::*, register_subxact_callback, register_xact_callback,
+    XactCallbackReceipt, pg_sys::panic::CaughtError, prelude::*, register_subxact_callback,
+    register_xact_callback,
 };
-use std::{cell::RefCell, collections::HashMap, fmt};
+use std::{cell::RefCell, collections::HashMap, fmt, panic::AssertUnwindSafe};
 use supabase_wrappers::prelude::report_warning;
 
 /// The name of the table storing FDW statistics
@@ -65,6 +66,18 @@ thread_local! {
         RefCell::new(vec![HashMap::new()]);
     // Saved (sub)xact callbacks so we can drop them explicitly.
     static TXN_CALLBACKS: RefCell<Option<TxnCallbacks>> = const { RefCell::new(None) };
+    // Stats table info
+    static STATS_TABLE: RefCell<Option<StatsTable>> = const { RefCell::new(None) };
+}
+
+/// The stats table info
+struct StatsTable {
+    /// Schema qualified table name
+    name: String,
+    /// Table oid
+    table_oid: pg_sys::Oid,
+    /// Table owner oid
+    table_owner_oid: pg_sys::Oid,
 }
 
 /// Registered transaction and subtransaction callbacks.
@@ -81,6 +94,9 @@ struct TxnCallbacks {
 /// * `inc` - The increment value
 #[allow(dead_code)]
 pub(crate) fn inc_stats(fdw_name: &str, metric: Metric, inc: i64) {
+    if !check_stats_access() {
+        return;
+    }
     let txn_lvl = unsafe { pg_sys::GetCurrentTransactionNestLevel() } as usize;
     TXN_STATS.with_borrow_mut(|txn_stats| {
         // Grow the `txn_stats` stack to the current subtransaction level.
@@ -105,6 +121,9 @@ pub(crate) fn inc_stats(fdw_name: &str, metric: Metric, inc: i64) {
 /// * `metadata` - JSON metadata to associate with the FDW
 #[allow(dead_code)]
 pub(crate) fn set_metadata(fdw_name: &str, metadata: Option<JsonB>) {
+    if !check_stats_access() {
+        return;
+    }
     let txn_lvl = unsafe { pg_sys::GetCurrentTransactionNestLevel() } as usize;
     TXN_STATS.with_borrow_mut(|txn_stats| {
         // Grow the `txn_stats` stack to the current subtransaction level.
@@ -120,6 +139,57 @@ pub(crate) fn set_metadata(fdw_name: &str, metadata: Option<JsonB>) {
             .metadata = Some(metadata);
     });
     register_txn_callbacks();
+}
+
+/// Checks that stats can be recorded in this transaction for the current user.
+///
+/// Returns `false` if stats should be skipped (read-only or SERIALIZABLE transaction, or no stats
+/// table), and raises an error if the current user can't write the stats table.
+fn check_stats_access() -> bool {
+    if unsafe { pg_sys::XactReadOnly } {
+        return false;
+    }
+
+    // Skip stats in SERIALIZABLE transactions. Writing the shared stats row can cause
+    // serialization failures, in this commit or another session's, that the flush
+    // can't catch.
+    if unsafe { pg_sys::XactIsoLevel } == pg_sys::XACT_SERIALIZABLE as i32 {
+        return false;
+    }
+
+    let cached_table_oid = STATS_TABLE.with_borrow(|t| t.as_ref().map(|t| t.table_oid));
+
+    let (table_oid, new_stats_table) = match cached_table_oid {
+        Some(table_oid) => (table_oid, None),
+        None => match get_stats_table() {
+            Ok(table) => (table.table_oid, Some(table)),
+            Err(e) => {
+                report_warning(format!("Failed to get stats table: {e}"));
+                return false;
+            }
+        },
+    };
+
+    // Check that the current user has INSERT and UPDATE privileges on the stats table.
+    for mode in [pg_sys::ACL_INSERT, pg_sys::ACL_UPDATE] {
+        unsafe {
+            let res =
+                pg_sys::pg_class_aclcheck(table_oid, pg_sys::GetUserId(), mode as pg_sys::AclMode);
+            if res != pg_sys::AclResult::ACLCHECK_OK {
+                pg_sys::aclcheck_error(
+                    res,
+                    pg_sys::ObjectType::OBJECT_TABLE,
+                    c"wrappers_fdw_stats".as_ptr(),
+                );
+            }
+        }
+    }
+
+    if new_stats_table.is_some() {
+        STATS_TABLE.set(new_stats_table);
+    }
+
+    true
 }
 
 /// Retrieves metadata for the specified FDW
@@ -160,10 +230,14 @@ pub(crate) fn get_metadata(fdw_name: &str) -> Option<JsonB> {
         }
     };
 
-    let sql = format!("select metadata from {stats_table} where fdw_name = $1");
+    let sql = format!(
+        "select metadata from {} where fdw_name = $1",
+        stats_table.name
+    );
 
     match Spi::get_one_with_args(&sql, &[fdw_name.into()]) {
         Ok(metadata) => metadata,
+        Err(spi::SpiError::InvalidPosition) => None,
         Err(e) => {
             report_warning(format!("Failed to get metadata: {e}"));
             None
@@ -179,8 +253,10 @@ fn register_txn_callbacks() {
     }
 
     let flush_on_commit = || {
-        flush_txn_stats();
+        let txn_stats = TXN_STATS.replace(vec![HashMap::new()]);
+        let stats_table = STATS_TABLE.take();
         unregister_txn_callbacks();
+        flush_txn_stats(txn_stats, stats_table);
     };
 
     let drop_txn_stats = || {
@@ -235,6 +311,7 @@ fn register_txn_callbacks() {
 
 /// Explicitly unregisters the transaction callbacks.
 fn unregister_txn_callbacks() {
+    STATS_TABLE.set(None);
     if let Some(callbacks) = TXN_CALLBACKS.take() {
         callbacks
             .xact
@@ -247,13 +324,52 @@ fn unregister_txn_callbacks() {
     }
 }
 
-/// Writes the buffered stats during the transaction (counters and metadata) to the table.
-fn flush_txn_stats() {
-    let _snapshot = SnapshotGuard::new();
-
-    let txn_stats = TXN_STATS.replace(vec![HashMap::new()]);
-
+/// Writes the buffered stats in a subtransaction. If the write fails, the error is
+/// reported as a warning and the stats are dropped, so the commit still succeeds.
+fn flush_txn_stats(txn_stats: Vec<HashMap<String, TxnStats>>, stats_table: Option<StatsTable>) {
     let top_txn_stats = txn_stats.into_iter().next().unwrap_or_default();
+
+    if top_txn_stats.is_empty() {
+        return;
+    }
+
+    let memory_context = unsafe { pg_sys::CurrentMemoryContext };
+    let resource_owner = unsafe { pg_sys::CurrentResourceOwner };
+
+    unsafe { pg_sys::BeginInternalSubTransaction(std::ptr::null()) };
+
+    // Run the write in a subtransaction, so a possible failure rolls back only the stats
+    // write and not the user transaction.
+    let result = PgTryBuilder::new(AssertUnwindSafe(|| {
+        write_txn_stats(top_txn_stats, stats_table);
+        unsafe { pg_sys::ReleaseCurrentSubTransaction() };
+        Ok(())
+    }))
+    .catch_others(|error| {
+        unsafe {
+            pg_sys::FlushErrorState();
+            pg_sys::RollbackAndReleaseCurrentSubTransaction();
+        }
+        Err(match error {
+            CaughtError::PostgresError(e) | CaughtError::ErrorReport(e) => e.message().to_string(),
+            CaughtError::RustPanic { ereport, .. } => ereport.message().to_string(),
+        })
+    })
+    .execute();
+
+    unsafe {
+        pg_sys::CurrentMemoryContext = memory_context;
+        pg_sys::CurrentResourceOwner = resource_owner;
+    }
+
+    if let Err(e) = result {
+        report_warning(format!("Failed to write FDW stats: {e}"));
+    }
+}
+
+/// Writes the buffered stats during the transaction (counters and metadata) to the table.
+fn write_txn_stats(top_txn_stats: HashMap<String, TxnStats>, stats_table: Option<StatsTable>) {
+    let _snapshot = SnapshotGuard::new();
 
     let mut top_txn_stats_vec: Vec<(String, TxnStats)> = top_txn_stats.into_iter().collect();
 
@@ -264,13 +380,18 @@ fn flush_txn_stats() {
     // Sort by FDW name so we iterate stats in same order from all backends.
     top_txn_stats_vec.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let stats_table = match get_stats_table() {
+    let stats_table = match stats_table.map_or_else(get_stats_table, Ok) {
         Ok(table) => table,
         Err(e) => {
             report_warning(format!("Failed to get stats table: {e}"));
             return;
         }
     };
+
+    // We have already checked permission to write/update to table so now we switch
+    // to table owner id to commit them.
+    let _owner = UserGuard::switch_to(stats_table.table_owner_oid);
+    let stats_table = stats_table.name;
 
     for (fdw_name, fdw_txn_stats) in top_txn_stats_vec {
         for (metric, value) in fdw_txn_stats.numeric {
@@ -318,17 +439,61 @@ impl Drop for SnapshotGuard {
     }
 }
 
-/// Returns the fully qualified name of the statistics table
-fn get_stats_table() -> Result<String, &'static str> {
+/// RAII guard that runs as another user oid until dropped.
+struct UserGuard {
+    saved_user_oid: pg_sys::Oid,
+    saved_sec_context: i32,
+}
+
+impl UserGuard {
+    fn switch_to(user: pg_sys::Oid) -> Self {
+        let mut saved_user_oid = pg_sys::InvalidOid;
+        let mut saved_sec_context = 0;
+        unsafe {
+            pg_sys::GetUserIdAndSecContext(&mut saved_user_oid, &mut saved_sec_context);
+            pg_sys::SetUserIdAndSecContext(
+                user,
+                saved_sec_context | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32,
+            );
+        }
+        Self {
+            saved_user_oid,
+            saved_sec_context,
+        }
+    }
+}
+
+impl Drop for UserGuard {
+    fn drop(&mut self) {
+        unsafe { pg_sys::SetUserIdAndSecContext(self.saved_user_oid, self.saved_sec_context) };
+    }
+}
+
+/// Returns the statistics table name, oid and owner.
+fn get_stats_table() -> Result<StatsTable, &'static str> {
     let sql = format!(
-        "select b.nspname || '.{WRAPPERS_STATS_TABLE_NAME}'
-         from pg_catalog.pg_extension a join pg_namespace b on a.extnamespace = b.oid
-         where a.extname = 'wrappers'"
+        "select quote_ident(n.nspname) || '.{WRAPPERS_STATS_TABLE_NAME}', c.oid as table_oid, c.relowner as table_owner_oid
+         from pg_catalog.pg_extension e
+         join pg_catalog.pg_namespace n on n.oid = e.extnamespace
+         join pg_catalog.pg_class c
+           on c.relnamespace = n.oid and c.relname = '{WRAPPERS_STATS_TABLE_NAME}'
+         where e.extname = 'wrappers'"
     );
 
-    Spi::get_one(&sql)
-        .map_err(|_| "wrappers extension is not installed")?
-        .ok_or("fdw stats table is not created")
+    Spi::connect(|client| {
+        let row = client
+            .select(&sql, Some(1), &[])
+            .map_err(|_| "failed to look up the stats table")?
+            .first();
+        match (row.get::<String>(1), row.get(2), row.get(3)) {
+            (Ok(Some(name)), Ok(Some(table_oid)), Ok(Some(table_owner_oid))) => Ok(StatsTable {
+                name,
+                table_oid,
+                table_owner_oid,
+            }),
+            _ => Err("wrappers extension or fdw stats table not found"),
+        }
+    })
 }
 
 /// Checks if the current transaction is read-only
@@ -717,5 +882,138 @@ mod txn_tests {
             .unwrap();
 
         assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(110));
+    }
+
+    /// A role without privileges on the stats table can record stats through a
+    /// `SECURITY DEFINER` function.
+    #[test]
+    fn stats_security_definer_caller_writes_stats() {
+        let fdw = "definer";
+        let mut client = session();
+
+        // Clean up what a previous run may have left behind
+        client
+            .batch_execute(
+                "drop function if exists tests._test_definer_inc();
+                 drop owned by stats_no_priv;
+                 drop role if exists stats_no_priv;",
+            )
+            .ok();
+
+        client
+            .batch_execute(
+                "create role stats_no_priv;
+                 create function tests._test_definer_inc() returns void
+                   language sql security definer
+                   as $$ select tests._test_inc_stats('definer', 'rows_in', 4) $$;
+                 grant usage on schema tests to stats_no_priv;
+                 grant execute on function tests._test_definer_inc() to stats_no_priv;",
+            )
+            .unwrap();
+
+        client
+            .batch_execute(
+                "set role stats_no_priv;
+                 begin;
+                 select tests._test_definer_inc();
+                 commit;
+                 reset role;",
+            )
+            .unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(4));
+    }
+
+    /// A `REPEATABLE READ` transaction records its stats.
+    #[test]
+    fn stats_repeatable_read_writes_stats() {
+        let fdw = "repeatable_read";
+        let mut client = session();
+
+        client
+            .batch_execute("begin isolation level repeatable read")
+            .unwrap();
+        inc(&mut client, fdw, "rows_in", 5);
+        client.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(5));
+    }
+
+    /// A `REPEATABLE READ` transaction whose stats row was updated by another
+    /// session still commits; only its stats are dropped.
+    #[test]
+    fn stats_repeatable_read_conflict_commits() {
+        let fdw = "repeatable_read_conflict";
+        let mut a = session();
+        let mut b = session();
+
+        inc(&mut a, fdw, "rows_in", 1);
+
+        a.batch_execute("begin isolation level repeatable read")
+            .unwrap();
+        inc(&mut a, fdw, "rows_in", 10);
+
+        inc(&mut b, fdw, "rows_in", 2);
+
+        a.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(3));
+    }
+
+    /// A `SERIALIZABLE` transaction records no stats.
+    #[test]
+    fn stats_serializable_skips_stats() {
+        let fdw = "serializable";
+        let mut client = session();
+
+        client
+            .batch_execute("begin isolation level serializable")
+            .unwrap();
+        inc(&mut client, fdw, "rows_in", 5);
+        client.batch_execute("commit").unwrap();
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), None);
+    }
+
+    /// An error while writing the stats doesn't fail the commit; the user's
+    /// changes are kept and the stats are dropped.
+    #[test]
+    fn stats_write_error_commits() {
+        let fdw = "write_error";
+        let mut client = session();
+
+        client
+            .batch_execute(
+                "create or replace function tests._test_stats_error() returns trigger
+                   language plpgsql as $$ begin raise exception 'stats write failed'; end $$;
+                 drop trigger if exists _test_stats_error on wrappers_fdw_stats;
+                 create trigger _test_stats_error before insert or update on wrappers_fdw_stats
+                   for each row when (new.fdw_name = 'write_error')
+                   execute function tests._test_stats_error();
+                 create table if not exists tests._test_user_data (id int);
+                 truncate tests._test_user_data;",
+            )
+            .unwrap();
+
+        client.batch_execute("begin").unwrap();
+        client
+            .batch_execute("insert into tests._test_user_data values (1)")
+            .unwrap();
+        inc(&mut client, fdw, "rows_in", 5);
+        client.batch_execute("commit").unwrap();
+
+        let user_rows: i64 = client
+            .query_one("select count(*) from tests._test_user_data", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(user_rows, 1);
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), None);
+
+        // Stats are written again in the next transaction once the error is gone
+        client
+            .batch_execute("drop trigger _test_stats_error on wrappers_fdw_stats")
+            .unwrap();
+        inc(&mut client, fdw, "rows_in", 2);
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(2));
     }
 }
