@@ -585,7 +585,7 @@ impl Guest for PaddleFdw {
     }
 
     fn delete(_ctx: &Context, _rowid: Cell) -> FdwResult {
-        unimplemented!("delete on foreign table is not supported");
+        Err("delete on foreign table is not supported".to_string())
     }
 
     fn end_modify(_ctx: &Context) -> FdwResult {
