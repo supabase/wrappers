@@ -13,6 +13,9 @@ use supabase_wrappers::prelude::report_warning;
 /// The name of the table storing FDW statistics
 const WRAPPERS_STATS_TABLE_NAME: &str = "wrappers_fdw_stats";
 
+/// Custom lock timeout for writing statistics
+const WRAPPERS_STATS_LOCK_TIMEOUT: &str = "250ms";
+
 /// Metrics that can be collected for FDWs
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
@@ -170,8 +173,8 @@ fn check_stats_access() -> bool {
         },
     };
 
-    // Check that the current user has INSERT and UPDATE privileges on the stats table.
-    for mode in [pg_sys::ACL_INSERT, pg_sys::ACL_UPDATE] {
+    // Check that the current user has needed privileges on the stats table.
+    for mode in [pg_sys::ACL_SELECT, pg_sys::ACL_INSERT, pg_sys::ACL_UPDATE] {
         unsafe {
             let res =
                 pg_sys::pg_class_aclcheck(table_oid, pg_sys::GetUserId(), mode as pg_sys::AclMode);
@@ -231,7 +234,7 @@ pub(crate) fn get_metadata(fdw_name: &str) -> Option<JsonB> {
     };
 
     let sql = format!(
-        "select metadata from {} where fdw_name = $1",
+        "select metadata from {} where fdw_name operator(pg_catalog.=) $1",
         stats_table.name
     );
 
@@ -254,9 +257,10 @@ fn register_txn_callbacks() {
 
     let flush_on_commit = || {
         let txn_stats = TXN_STATS.replace(vec![HashMap::new()]);
-        let stats_table = STATS_TABLE.take();
+        if let Some(stats_table) = STATS_TABLE.take() {
+            flush_txn_stats(txn_stats, stats_table);
+        }
         unregister_txn_callbacks();
-        flush_txn_stats(txn_stats, stats_table);
     };
 
     let drop_txn_stats = || {
@@ -325,8 +329,9 @@ fn unregister_txn_callbacks() {
 }
 
 /// Writes the buffered stats in a subtransaction. If the write fails, the error is
-/// reported as a warning and the stats are dropped, so the commit still succeeds.
-fn flush_txn_stats(txn_stats: Vec<HashMap<String, TxnStats>>, stats_table: Option<StatsTable>) {
+/// reported as a warning and the stats are dropped, so the commit still succeeds. A
+/// query cancel is re-raised, so the commit is cancelled.
+fn flush_txn_stats(txn_stats: Vec<HashMap<String, TxnStats>>, stats_table: StatsTable) {
     let top_txn_stats = txn_stats.into_iter().next().unwrap_or_default();
 
     if top_txn_stats.is_empty() {
@@ -351,8 +356,8 @@ fn flush_txn_stats(txn_stats: Vec<HashMap<String, TxnStats>>, stats_table: Optio
             pg_sys::RollbackAndReleaseCurrentSubTransaction();
         }
         Err(match error {
-            CaughtError::PostgresError(e) | CaughtError::ErrorReport(e) => e.message().to_string(),
-            CaughtError::RustPanic { ereport, .. } => ereport.message().to_string(),
+            CaughtError::PostgresError(e) | CaughtError::ErrorReport(e) => Box::new(e),
+            CaughtError::RustPanic { ereport, .. } => Box::new(ereport),
         })
     })
     .execute();
@@ -363,34 +368,27 @@ fn flush_txn_stats(txn_stats: Vec<HashMap<String, TxnStats>>, stats_table: Optio
     }
 
     if let Err(e) = result {
-        report_warning(format!("Failed to write FDW stats: {e}"));
+        if e.sql_error_code() == PgSqlErrorCode::ERRCODE_QUERY_CANCELED {
+            // Raise it as a new error, the original one has already been flushed.
+            CaughtError::ErrorReport(*e).rethrow();
+        }
+        report_warning(format!("Failed to write FDW stats: {}", e.message()));
     }
 }
 
 /// Writes the buffered stats during the transaction (counters and metadata) to the table.
-fn write_txn_stats(top_txn_stats: HashMap<String, TxnStats>, stats_table: Option<StatsTable>) {
-    let _snapshot = SnapshotGuard::new();
-
+fn write_txn_stats(top_txn_stats: HashMap<String, TxnStats>, stats_table: StatsTable) {
     let mut top_txn_stats_vec: Vec<(String, TxnStats)> = top_txn_stats.into_iter().collect();
 
-    if top_txn_stats_vec.is_empty() || is_txn_read_only() {
+    // Checked again here, the transaction can turn read-only after the stats were recorded
+    if unsafe { pg_sys::XactReadOnly } {
         return;
     }
 
     // Sort by FDW name so we iterate stats in same order from all backends.
     top_txn_stats_vec.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let stats_table = match stats_table.map_or_else(get_stats_table, Ok) {
-        Ok(table) => table,
-        Err(e) => {
-            report_warning(format!("Failed to get stats table: {e}"));
-            return;
-        }
-    };
-
-    // We have already checked permission to write/update to table so now we switch
-    // to table owner id to commit them.
-    let _owner = UserGuard::switch_to(stats_table.table_owner_oid);
+    let _guard = TxnStatsWriteGuard::new(stats_table.table_owner_oid);
     let stats_table = stats_table.name;
 
     for (fdw_name, fdw_txn_stats) in top_txn_stats_vec {
@@ -423,61 +421,78 @@ fn write_txn_stats(top_txn_stats: HashMap<String, TxnStats>, stats_table: Option
     }
 }
 
-/// RAII guard that keeps a snapshot active for SPI calls.
-struct SnapshotGuard;
-
-impl SnapshotGuard {
-    fn new() -> Self {
-        unsafe { pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot()) };
-        Self
-    }
-}
-
-impl Drop for SnapshotGuard {
-    fn drop(&mut self) {
-        unsafe { pg_sys::PopActiveSnapshot() };
-    }
-}
-
-/// RAII guard that runs as another user oid until dropped.
-struct UserGuard {
+/// RAII guard with the environment needed to write the stats, restored when dropped:
+///
+/// - an active snapshot, for the SPI calls
+/// - the stats table owner as the current user. The caller's permission to write was already
+///   checked when the stats were recorded.
+/// - a `search_path` limited to system schemas.
+/// - a short `lock_timeout`, so a locked stats row doesn't stall the commit
+struct TxnStatsWriteGuard {
     saved_user_oid: pg_sys::Oid,
     saved_sec_context: i32,
+    current_guc_nest_level: i32,
 }
 
-impl UserGuard {
-    fn switch_to(user: pg_sys::Oid) -> Self {
+impl TxnStatsWriteGuard {
+    fn new(table_owner_oid: pg_sys::Oid) -> Self {
         let mut saved_user_oid = pg_sys::InvalidOid;
         let mut saved_sec_context = 0;
         unsafe {
+            pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
             pg_sys::GetUserIdAndSecContext(&mut saved_user_oid, &mut saved_sec_context);
             pg_sys::SetUserIdAndSecContext(
-                user,
-                saved_sec_context | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32,
+                table_owner_oid,
+                saved_sec_context
+                    | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32
+                    | pg_sys::SECURITY_RESTRICTED_OPERATION as i32,
             );
         }
-        Self {
+        let current_guc_nest_level = unsafe { pg_sys::NewGUCNestLevel() };
+        let guard = Self {
             saved_user_oid,
             saved_sec_context,
+            current_guc_nest_level,
+        };
+
+        // Explicitly set `search_path` and `lock_timeout`.
+        let sql = format!(
+            "set local search_path = pg_catalog, pg_temp;
+             set local lock_timeout = '{WRAPPERS_STATS_LOCK_TIMEOUT}'"
+        );
+
+        if let Err(e) = Spi::run(&sql) {
+            // Writing without these settings is not safe
+            error!("failed to set up the stats write: {e}");
         }
+
+        guard
     }
 }
 
-impl Drop for UserGuard {
+impl Drop for TxnStatsWriteGuard {
     fn drop(&mut self) {
-        unsafe { pg_sys::SetUserIdAndSecContext(self.saved_user_oid, self.saved_sec_context) };
+        unsafe {
+            pg_sys::AtEOXact_GUC(true, self.current_guc_nest_level);
+            pg_sys::SetUserIdAndSecContext(self.saved_user_oid, self.saved_sec_context);
+            pg_sys::PopActiveSnapshot();
+        }
     }
 }
 
 /// Returns the statistics table name, oid and owner.
 fn get_stats_table() -> Result<StatsTable, &'static str> {
+    // Everything is schema qualified, this runs with the caller's `search_path` and the returned
+    // name is later used in SQL run as the table owner.
     let sql = format!(
-        "select quote_ident(n.nspname) || '.{WRAPPERS_STATS_TABLE_NAME}', c.oid as table_oid, c.relowner as table_owner_oid
+        "select pg_catalog.quote_ident(n.nspname) operator(pg_catalog.||) '.{WRAPPERS_STATS_TABLE_NAME}',
+             c.oid as table_oid, c.relowner as table_owner_oid
          from pg_catalog.pg_extension e
-         join pg_catalog.pg_namespace n on n.oid = e.extnamespace
+         join pg_catalog.pg_namespace n on n.oid operator(pg_catalog.=) e.extnamespace
          join pg_catalog.pg_class c
-           on c.relnamespace = n.oid and c.relname = '{WRAPPERS_STATS_TABLE_NAME}'
-         where e.extname = 'wrappers'"
+           on c.relnamespace operator(pg_catalog.=) n.oid
+           and c.relname operator(pg_catalog.=) '{WRAPPERS_STATS_TABLE_NAME}'
+         where e.extname operator(pg_catalog.=) 'wrappers'"
     );
 
     Spi::connect(|client| {
@@ -494,11 +509,6 @@ fn get_stats_table() -> Result<StatsTable, &'static str> {
             _ => Err("wrappers extension or fdw stats table not found"),
         }
     })
-}
-
-/// Checks if the current transaction is read-only
-fn is_txn_read_only() -> bool {
-    Spi::get_one("show transaction_read_only") == Ok(Some("on"))
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -541,6 +551,14 @@ mod tests {
 #[cfg(test)]
 mod txn_tests {
     use postgres::Client;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Tests that lock the stats table or change its triggers take turns, otherwise other tests
+    /// can hit the lock timeout and lose their stats.
+    fn lock_stats_table() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Opens a new session backend
     fn session() -> Client {
@@ -979,6 +997,7 @@ mod txn_tests {
     /// changes are kept and the stats are dropped.
     #[test]
     fn stats_write_error_commits() {
+        let _lock = lock_stats_table();
         let fdw = "write_error";
         let mut client = session();
 
@@ -1015,5 +1034,129 @@ mod txn_tests {
             .unwrap();
         inc(&mut client, fdw, "rows_in", 2);
         assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(2));
+    }
+
+    /// A stats row locked by another session must not stall the commit; the
+    /// stats are dropped instead.
+    #[test]
+    fn stats_locked_row_does_not_stall_commit() {
+        let _lock = lock_stats_table();
+        let fdw = "locked_row";
+        let mut a = session();
+        let mut b = session();
+
+        inc(&mut a, fdw, "rows_in", 1);
+        a.batch_execute("begin").unwrap();
+        a.execute(
+            "select 1 from wrappers_fdw_stats where fdw_name = $1 for update",
+            &[&fdw],
+        )
+        .unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            inc(&mut b, fdw, "rows_in", 2);
+            done_tx.send(()).unwrap();
+        });
+        let done = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+
+        // Release the lock before asserting, so a blocked writer can finish
+        a.batch_execute("rollback").unwrap();
+        writer.join().unwrap();
+
+        assert!(done.is_ok(), "commit waited on the locked stats row");
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(1));
+    }
+
+    /// A cancel request received while writing the stats cancels the commit.
+    #[test]
+    fn stats_query_canceled_aborts_commit() {
+        let _lock = lock_stats_table();
+        let fdw = "canceled";
+        let mut client = session();
+
+        client
+            .batch_execute(
+                "create or replace function tests._test_stats_cancel() returns trigger
+                   language plpgsql as $$ begin
+                     raise exception 'canceled' using errcode = 'query_canceled';
+                   end $$;
+                 drop trigger if exists _test_stats_cancel on wrappers_fdw_stats;
+                 create trigger _test_stats_cancel before insert or update on wrappers_fdw_stats
+                   for each row when (new.fdw_name = 'canceled')
+                   execute function tests._test_stats_cancel();",
+            )
+            .unwrap();
+
+        client.batch_execute("begin").unwrap();
+        inc(&mut client, fdw, "rows_in", 5);
+        let error = client.batch_execute("commit").unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&postgres::error::SqlState::QUERY_CANCELED)
+        );
+
+        // The session still records stats afterwards
+        client
+            .batch_execute("drop trigger _test_stats_cancel on wrappers_fdw_stats")
+            .unwrap();
+        inc(&mut client, fdw, "rows_in", 2);
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(2));
+    }
+
+    /// Recording stats while the stats are being written doesn't stop the session
+    /// from recording stats afterwards.
+    #[test]
+    fn stats_recorded_during_flush() {
+        let _lock = lock_stats_table();
+        let fdw = "reentrant";
+        let mut client = session();
+
+        client
+            .batch_execute(
+                "create or replace function tests._test_stats_reenter() returns trigger
+                   language plpgsql as $$ begin
+                     perform tests._test_inc_stats('reentrant_inner', 'rows_in', 1);
+                     return new;
+                   end $$;
+                 drop trigger if exists _test_stats_reenter on wrappers_fdw_stats;
+                 create trigger _test_stats_reenter before insert or update on wrappers_fdw_stats
+                   for each row when (new.fdw_name = 'reentrant')
+                   execute function tests._test_stats_reenter();",
+            )
+            .unwrap();
+
+        inc(&mut client, fdw, "rows_in", 1);
+        inc(&mut client, fdw, "rows_in", 2);
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(3));
+    }
+
+    /// Functions found through the caller's `search_path` are never used to write the stats.
+    #[test]
+    fn stats_ignore_caller_search_path() {
+        let fdw = "search_path";
+        let mut client = session();
+
+        client
+            .batch_execute(
+                "drop schema if exists _test_custom_schema cascade;
+                 create schema _test_custom_schema;
+                 create function _test_custom_schema.quote_ident(name) returns text
+                   language plpgsql as $$ begin raise exception 'hijacked quote_ident'; end $$;
+                 create function _test_custom_schema.now() returns timestamptz
+                   language plpgsql as $$ begin raise exception 'hijacked now'; end $$;
+                 set search_path = _test_custom_schema, pg_catalog;",
+            )
+            .unwrap();
+
+        inc(&mut client, fdw, "rows_in", 1);
+        inc(&mut client, fdw, "rows_in", 2);
+
+        assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(3));
+
+        // The caller's `search_path` is restored after the write
+        let search_path: String = client.query_one("show search_path", &[]).unwrap().get(0);
+        assert_eq!(search_path, "_test_custom_schema, pg_catalog");
     }
 }

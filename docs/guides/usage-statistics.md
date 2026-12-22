@@ -28,3 +28,11 @@ Statistics are collected during the transaction and written to the table when it
 - Within a transaction, statistics from a savepoint that is rolled back are discarded.
 - Statistics of prepared transactions (`PREPARE TRANSACTION`) are not recorded.
 - Read-only transactions don't record any statistics.
+- `SERIALIZABLE` transactions don't record any statistics.
+
+Problems with writing statistics don't fail your transaction: it still commits, but its statistics are lost and a warning is logged. This can happen when:
+
+- Another transaction holds the FDW's statistics row for more than 250 ms.
+- A `REPEATABLE READ` transaction commits after another session has updated the same FDW's statistics.
+
+Only a cancel request (`pg_cancel_backend` or a statement timeout) received while the statistics are being written cancels the commit.
