@@ -11,15 +11,16 @@ use super::super::bindings::v1::supabase::wrappers::http::{
 use super::FdwHost;
 
 // convert guest headers to HeaderMap
-fn guest_to_header_map(headers: &GuestHeaders) -> HeaderMap {
+fn guest_to_header_map(headers: &GuestHeaders) -> Result<HeaderMap, GuestHttpError> {
     let mut header_map = HeaderMap::new();
     for (hdr, value) in headers {
-        header_map.insert(
-            HeaderName::from_lowercase(hdr.as_bytes()).unwrap(),
-            HeaderValue::from_str(value).unwrap(),
-        );
+        let name = HeaderName::from_bytes(hdr.as_bytes())
+            .map_err(|e| format!("invalid header name `{hdr}`: {e}"))?;
+        let val = HeaderValue::from_str(value)
+            .map_err(|e| format!("invalid header value for `{hdr}`: {e}"))?;
+        header_map.insert(name, val);
     }
-    header_map
+    Ok(header_map)
 }
 
 // convert HeaderMap to guest headers
@@ -37,7 +38,7 @@ fn header_map_to_guest(headers: &HeaderMap) -> GuestHeaders {
 
 // create http request client with backoff retry
 fn create_client(headers: &GuestHeaders) -> Result<ClientWithMiddleware, GuestHttpError> {
-    let headers = guest_to_header_map(headers);
+    let headers = guest_to_header_map(headers)?;
     let client = reqwest::Client::builder()
         .default_headers(headers)
         .gzip(true)
@@ -185,3 +186,49 @@ const _: () = {
         }
     }
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_guest_to_header_map_valid_headers() {
+        let headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("Authorization".to_string(), "Bearer tok123".to_string()),
+        ];
+
+        let map = guest_to_header_map(&headers).expect("valid headers should succeed");
+        assert_eq!(map.get("content-type").unwrap(), "application/json");
+        assert_eq!(map.get("authorization").unwrap(), "Bearer tok123");
+    }
+
+    #[test]
+    fn test_guest_to_header_map_invalid_header_name() {
+        let headers = vec![("invalid header".to_string(), "value".to_string())];
+
+        let err = guest_to_header_map(&headers).unwrap_err();
+        assert!(
+            err.contains("invalid header name `invalid header`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_guest_to_header_map_invalid_header_value_does_not_leak_secret() {
+        let headers = vec![(
+            "authorization".to_string(),
+            "Bearer super_secret_token\n".to_string(),
+        )];
+
+        let err = guest_to_header_map(&headers).unwrap_err();
+        assert!(
+            err.contains("invalid header value for `authorization`"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.contains("super_secret_token"),
+            "error leaked secret value: {err}"
+        );
+    }
+}

@@ -18,6 +18,9 @@ enum DuckdbFdwError {
     #[error("server type '{0}' is invalid")]
     InvalidServerType(String),
 
+    #[error("no secret found in vault with id {0}")]
+    SecretNotFound(String),
+
     #[error("column '{0}' data type is not supported")]
     UnsupportedColumnType(String),
 
