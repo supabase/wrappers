@@ -92,7 +92,7 @@ impl DuckdbFdw {
         let sql_batch = String::default()
             + self.svr_type.get_presettings_sql()
             + self.svr_type.get_duckdb_extension_sql()
-            + &self.svr_type.get_settings_sql(&self.svr_opts)
+            + &self.svr_type.get_settings_sql(&self.svr_opts)?
             + &self.svr_type.get_create_secret_sql(&self.svr_opts)
             + &self.svr_type.get_attach_sql(&self.svr_opts)?;
 
@@ -445,6 +445,14 @@ impl ForeignDataWrapper<DuckdbFdwError> for DuckdbFdw {
         if let Some(oid) = catalog {
             if oid == FOREIGN_SERVER_RELATION_ID {
                 check_options_contain(&options, "type")?;
+                if options.iter().flatten().any(|o| o == "type=md") {
+                    check_options_contain(&options, "database")?;
+                    if check_options_contain(&options, "motherduck_token").is_err()
+                        && check_options_contain(&options, "vault_motherduck_token").is_err()
+                    {
+                        check_options_contain(&options, "motherduck_token")?;
+                    }
+                }
             } else if oid == FOREIGN_TABLE_RELATION_ID {
                 check_options_contain(&options, "table")?;
             }
