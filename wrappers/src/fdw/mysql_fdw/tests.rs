@@ -883,6 +883,61 @@ mod tests {
         );
     }
 
+    #[pg_test]
+    fn mysql_null_ordering() {
+        exec_mysql(&[
+            "DROP TABLE IF EXISTS testdb.null_order",
+            "CREATE TABLE testdb.null_order (id BIGINT PRIMARY KEY, v BIGINT)",
+            "INSERT INTO testdb.null_order VALUES (1, 10), (2, NULL), (3, 30)",
+        ]);
+
+        Spi::connect_mut(|c| {
+            c.update(
+                r#"CREATE FOREIGN DATA WRAPPER mysql_wrapper
+                    HANDLER mysql_fdw_handler VALIDATOR mysql_fdw_validator"#,
+                None,
+                &[],
+            )
+            .expect("failed to create foreign data wrapper");
+            c.update(
+                r#"CREATE SERVER mysql_server
+                     FOREIGN DATA WRAPPER mysql_wrapper
+                     OPTIONS (
+                       conn_string 'mysql://root:password@localhost:3306/testdb'
+                     )"#,
+                None,
+                &[],
+            )
+            .expect("failed to create server");
+            c.update(
+                r#"CREATE FOREIGN TABLE null_order (id bigint, v bigint)
+                     SERVER mysql_server
+                     OPTIONS (table 'null_order', rowid_column 'id')"#,
+                None,
+                &[],
+            )
+            .expect("failed to create foreign table");
+
+            // the sort and limit are pushed down, so MySQL picks the row
+            let first = |c: &pgrx::spi::SpiClient<'_>, order: &str| -> Option<i64> {
+                c.select(
+                    &format!("SELECT v FROM null_order ORDER BY v {order} LIMIT 1"),
+                    None,
+                    &[],
+                )
+                .expect("failed to select")
+                .next()
+                .and_then(|r| r.get::<i64>(1).unwrap())
+            };
+
+            // PostgreSQL sorts NULLs last for ASC and first for DESC
+            assert_eq!(first(c, "ASC"), Some(10));
+            assert_eq!(first(c, "DESC"), None);
+            assert_eq!(first(c, "ASC NULLS FIRST"), None);
+            assert_eq!(first(c, "DESC NULLS LAST"), Some(30));
+        });
+    }
+
     fn exec_mysql(queries: &[&str]) {
         let rt = create_async_runtime().expect("failed to create runtime");
         let pool = Pool::new("mysql://root:password@localhost:3306/testdb");

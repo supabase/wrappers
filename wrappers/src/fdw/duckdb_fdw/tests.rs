@@ -197,6 +197,60 @@ mod tests {
     }
 
     #[pg_test]
+    fn duckdb_null_ordering() {
+        Spi::connect_mut(|c| {
+            c.update(
+                r#"CREATE FOREIGN DATA WRAPPER duckdb_wrapper
+                     HANDLER duckdb_fdw_handler VALIDATOR duckdb_fdw_validator"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update(
+                r#"CREATE SERVER duckdb_server_nulls
+                     FOREIGN DATA WRAPPER duckdb_wrapper
+                     OPTIONS (
+                       type 's3',
+                       key_id 'admin',
+                       secret 'password',
+                       region 'us-east-1'
+                     )"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update(
+                r#"CREATE FOREIGN TABLE null_order (v bigint)
+                   SERVER duckdb_server_nulls
+                   OPTIONS (
+                     table '(select v::bigint as v from (values (10), (null), (30)) t(v))'
+                   )"#,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            // the sort and limit are pushed down, so DuckDB picks the row
+            let first = |order: &str| -> Option<i64> {
+                c.select(
+                    &format!("SELECT v FROM null_order ORDER BY v {order} LIMIT 1"),
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .next()
+                .and_then(|r| r.get::<i64>(1).unwrap())
+            };
+
+            // PostgreSQL sorts NULLs last for ASC and first for DESC
+            assert_eq!(first("ASC"), Some(10));
+            assert_eq!(first("DESC"), None);
+            assert_eq!(first("ASC NULLS FIRST"), None);
+            assert_eq!(first("DESC NULLS LAST"), Some(30));
+        });
+    }
+
+    #[pg_test]
     fn duckdb_sanitize_input() {
         use crate::fdw::duckdb_fdw::duckdb_fdw::DuckDBCellFormatter;
         use supabase_wrappers::prelude::{Cell, CellFormatter};
