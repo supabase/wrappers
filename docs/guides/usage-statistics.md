@@ -36,3 +36,5 @@ Problems with writing statistics don't fail your transaction: it still commits, 
 - A `REPEATABLE READ` transaction commits after another session has updated the same FDW's statistics.
 
 Only a cancel request (`pg_cancel_backend` or a statement timeout) received while the statistics are being written cancels the commit.
+
+The Stripe FDW's `request_cnt` in `metadata` is approximate: when transactions using the Stripe FDW overlap, some requests may not be counted. The other counters, such as `rows_in`, are not affected by this.

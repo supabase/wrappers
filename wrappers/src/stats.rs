@@ -255,17 +255,28 @@ fn register_txn_callbacks() {
         return;
     }
 
-    let flush_on_commit = || {
-        let txn_stats = TXN_STATS.replace(vec![HashMap::new()]);
+    // Drops the pending stats and unregisters the transaction callbacks.
+    let reset_txn_stats = || {
+        TXN_STATS.replace(vec![HashMap::new()]);
+        STATS_TABLE.set(None);
+        if let Some(callbacks) = TXN_CALLBACKS.take() {
+            callbacks
+                .xact
+                .into_iter()
+                .for_each(XactCallbackReceipt::unregister_callback);
+            callbacks
+                .subxact
+                .into_iter()
+                .for_each(SubXactCallbackReceipt::unregister_callback);
+        }
+    };
+
+    let flush_on_commit = move || {
+        let txn_stats: Vec<HashMap<String, TxnStats>> = TXN_STATS.replace(vec![HashMap::new()]);
         if let Some(stats_table) = STATS_TABLE.take() {
             flush_txn_stats(txn_stats, stats_table);
         }
-        unregister_txn_callbacks();
-    };
-
-    let drop_txn_stats = || {
-        TXN_STATS.replace(vec![HashMap::new()]);
-        unregister_txn_callbacks();
+        reset_txn_stats();
     };
 
     let start_subxact_level = |_, _| {
@@ -300,8 +311,8 @@ fn register_txn_callbacks() {
         xact: vec![
             register_xact_callback(PgXactCallbackEvent::PreCommit, flush_on_commit),
             // Prepared transactions can't be handled, so their stats are dropped.
-            register_xact_callback(PgXactCallbackEvent::PrePrepare, drop_txn_stats),
-            register_xact_callback(PgXactCallbackEvent::Abort, drop_txn_stats),
+            register_xact_callback(PgXactCallbackEvent::PrePrepare, reset_txn_stats),
+            register_xact_callback(PgXactCallbackEvent::Abort, reset_txn_stats),
         ],
         subxact: vec![
             register_subxact_callback(PgSubXactCallbackEvent::StartSub, start_subxact_level),
@@ -311,21 +322,6 @@ fn register_txn_callbacks() {
     };
 
     TXN_CALLBACKS.set(Some(callbacks));
-}
-
-/// Explicitly unregisters the transaction callbacks.
-fn unregister_txn_callbacks() {
-    STATS_TABLE.set(None);
-    if let Some(callbacks) = TXN_CALLBACKS.take() {
-        callbacks
-            .xact
-            .into_iter()
-            .for_each(XactCallbackReceipt::unregister_callback);
-        callbacks
-            .subxact
-            .into_iter()
-            .for_each(SubXactCallbackReceipt::unregister_callback);
-    }
 }
 
 /// Writes the buffered stats in a subtransaction. If the write fails, the error is
@@ -389,7 +385,15 @@ fn write_txn_stats(top_txn_stats: HashMap<String, TxnStats>, stats_table: StatsT
     top_txn_stats_vec.sort_by(|a, b| a.0.cmp(&b.0));
 
     let _guard = TxnStatsWriteGuard::new(stats_table.table_owner_oid);
-    let stats_table = stats_table.name;
+
+    // The table can be dropped, renamed or recreated after the stats were recorded
+    let stats_table = match get_stats_table() {
+        Ok(table) if table.table_oid == stats_table.table_oid => table.name,
+        _ => {
+            report_warning("Failed to write FDW stats: the stats table has changed");
+            return;
+        }
+    };
 
     for (fdw_name, fdw_txn_stats) in top_txn_stats_vec {
         for (metric, value) in fdw_txn_stats.numeric {
@@ -569,6 +573,31 @@ mod txn_tests {
         )
         .unwrap();
         pgrx_tests::client().unwrap().0
+    }
+
+    /// Opens a session in a new database, for tests that would break the ones running in parallel.
+    fn separate_database_session(dbname: &str) -> Client {
+        let mut client = session();
+        client
+            .batch_execute(&format!("drop database if exists {dbname} with (force)"))
+            .unwrap();
+        client
+            .batch_execute(&format!("create database {dbname}"))
+            .unwrap();
+        let row = client
+            .query_one("select current_setting('port'), current_user::text", &[])
+            .unwrap();
+        let (port, user): (String, String) = (row.get(0), row.get(1));
+
+        let mut client = postgres::Config::new()
+            .host("localhost")
+            .port(port.parse().unwrap())
+            .user(&user)
+            .dbname(dbname)
+            .connect(postgres::NoTls)
+            .unwrap();
+        client.batch_execute("create extension wrappers").unwrap();
+        client
     }
 
     /// Helper function to increments the metric.
@@ -1130,6 +1159,46 @@ mod txn_tests {
         inc(&mut client, fdw, "rows_in", 2);
 
         assert_eq!(fdw_stat_for_metric(fdw, "rows_in"), Some(3));
+        // Stats recorded during the write are dropped, not written with the next transaction
+        assert_eq!(fdw_stat_for_metric("reentrant_inner", "rows_in"), None);
+    }
+
+    /// Nothing is written if the stats table was replaced after the stats were recorded.
+    #[test]
+    fn stats_replaced_table_writes_nothing() {
+        let fdw = "replaced_table";
+        let mut client = separate_database_session("stats_replaced_table");
+
+        client.batch_execute("begin").unwrap();
+        inc(&mut client, fdw, "rows_in", 5);
+        client
+            .batch_execute(
+                "alter table wrappers_fdw_stats rename to wrappers_fdw_stats_old;
+                 create table wrappers_fdw_stats (like wrappers_fdw_stats_old including all);
+                 commit;",
+            )
+            .unwrap();
+
+        let rows: i64 = client
+            .query_one(
+                "select (select count(*) from wrappers_fdw_stats)
+                      + (select count(*) from wrappers_fdw_stats_old)",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(rows, 0);
+
+        // The next transaction writes to the new table
+        inc(&mut client, fdw, "rows_in", 2);
+        let rows_in: i64 = client
+            .query_one(
+                "select rows_in from wrappers_fdw_stats where fdw_name = $1",
+                &[&fdw],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(rows_in, 2);
     }
 
     /// Functions found through the caller's `search_path` are never used to write the stats.
