@@ -470,6 +470,103 @@ class MockServer(BaseHTTPRequestHandler):
   }
 }
             """
+        elif fdw == "famulor":
+            qs = parse_qs(urlparse(req_path).query)
+            offset = int(qs.get("offset", ["0"])[0])
+
+            if req_path.startswith("/calls/call-1"):
+                body = json.dumps(
+                    {
+                        "data": {
+                            "id": "call-1",
+                            "assistant_id": "asst-1",
+                            "direction": "outbound",
+                            "status": "completed",
+                            "duration_sec": 42,
+                            "sentiment": "positive",
+                            "created_at": "2026-12-13T16:49:26.429291+00:00",
+                        }
+                    }
+                )
+            elif req_path.startswith("/calls/"):
+                self.send_response(404)
+                self.send_header("Content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(bytes(json.dumps({"error": "not found"}), "utf-8"))
+                return
+            elif req_path.startswith("/calls"):
+                status_filter = qs.get("status", [None])[0]
+                if status_filter not in (None, "completed"):
+                    body = json.dumps(
+                        {
+                            "data": [],
+                            "meta": {"pagination": {"limit": 1, "offset": 0, "total": 0}},
+                        }
+                    )
+                elif offset == 0:
+                    body = json.dumps(
+                        {
+                            "data": [
+                                {
+                                    "id": "call-1",
+                                    "assistant_id": "asst-1",
+                                    "direction": "outbound",
+                                    "status": "completed",
+                                    "duration_sec": 42,
+                                    "sentiment": "positive",
+                                    "created_at": "2026-12-13T16:49:26.429291+00:00",
+                                }
+                            ],
+                            "meta": {"pagination": {"limit": 1, "offset": 0, "total": 2}},
+                        }
+                    )
+                else:
+                    body = json.dumps(
+                        {
+                            "data": [
+                                {
+                                    "id": "call-2",
+                                    "assistant_id": "asst-1",
+                                    "direction": "inbound",
+                                    "status": "completed",
+                                    "duration_sec": 18,
+                                    "sentiment": "neutral",
+                                    "created_at": "2026-12-13T17:10:00.000000+00:00",
+                                }
+                            ],
+                            "meta": {"pagination": {"limit": 1, "offset": 1, "total": 2}},
+                        }
+                    )
+            elif req_path.startswith("/balance"):
+                body = json.dumps(
+                    {
+                        "data": {
+                            "minutes_balance": 120,
+                            "credits_balance": 450.75,
+                            "plan_credits_balance": 100,
+                            "available_credits": 450.75,
+                            "currency": "EUR",
+                            "display_currency": "EUR",
+                            "voice_credits_per_min": 10,
+                        }
+                    }
+                )
+            else:
+                body = json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "asst-1",
+                                "name": "Support Voice Agent",
+                                "is_active": True,
+                                "mode": "cascade",
+                                "primary_language": "de",
+                                "created_at": "2026-10-08T20:05:33.676918+00:00",
+                            }
+                        ],
+                        "meta": {"pagination": {"limit": 100, "offset": 0, "total": 1}},
+                    }
+                )
         elif fdw == "langfuse":
             # Both endpoints report page/totalPages rather than a cursor, which is what
             # the older Langfuse read APIs do. `page=1` of `totalPages=2` means a

@@ -16,6 +16,7 @@
 | [Clerk](./wasm-wrappers/fdw/clerk_fdw)          | A Wasm FDW for [Clerk](https://www.clerk.com/)                                | ✅   | ❌     |
 | [Clickhouse](./wrappers/src/fdw/clickhouse_fdw) | A FDW for [ClickHouse](https://clickhouse.com/)                               | ✅   | ✅     |
 | [Cloudflare D1](./wasm-wrappers/fdw/cfd1_fdw)   | A Wasm FDW for [Cloudflare D1](https://developers.cloudflare.com/d1/)         | ✅   | ✅     |
+| [Famulor](./wasm-wrappers/fdw/famulor_fdw)      | A Wasm FDW for [Famulor](https://www.famulor.io/)                             | ✅   | ❌     |
 | [DuckDB](./wrappers/src/fdw/duckdb_fdw)         | A FDW for [DuckDB](https://duckdb.org/)                                       | ✅   | ❌     |
 | [DynamoDB](./wrappers/src/fdw/dynamodb_fdw)     | A FDW for [DynamoDB](https://aws.amazon.com/dynamodb/)                        | ✅   | ✅     |
 | [Firebase](./wrappers/src/fdw/firebase_fdw)     | A FDW for Google [Firebase](https://firebase.google.com/)                     | ✅   | ❌     |

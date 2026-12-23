@@ -989,6 +989,114 @@ mod tests {
                 .filter_map(|r| r.get_by_name::<f64, _>("total_cost").unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(costs, vec![0.0435, 0.0294]);
+
+            // Famulor FDW test
+            c.update(
+                r#"CREATE SERVER famulor_server
+                     FOREIGN DATA WRAPPER wasm_wrapper
+                     OPTIONS (
+                       fdw_package_url 'file://../../../target/wasm32-unknown-unknown/release/famulor_fdw.wasm',
+                       fdw_package_name 'supabase:famulor-fdw',
+                       fdw_package_version '>=0.1.0',
+                       api_url 'http://localhost:8096/famulor',
+                       api_key 'fam_test_key',
+                       page_size '1'
+                     )"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update(
+                r#"
+                  CREATE FOREIGN TABLE famulor_calls (
+                    id text,
+                    assistant_id text,
+                    direction text,
+                    status text,
+                    duration_sec integer,
+                    sentiment text,
+                    created_at timestamp,
+                    attrs jsonb
+                  )
+                  SERVER famulor_server
+                  OPTIONS (
+                    object 'calls',
+                    rowid_column 'id'
+                  )
+             "#,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            // page_size is 1 against a two-row paginated mock, so both rows return
+            // only if offset pagination continues past the first page.
+            let results = c
+                .select("SELECT id FROM famulor_calls ORDER BY id", None, &[])
+                .unwrap()
+                .filter_map(|r| r.get_by_name::<&str, _>("id").unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(results, vec!["call-1", "call-2"]);
+
+            // Status filter pushdown: mock returns empty for any status != 'completed'.
+            let filtered = c
+                .select(
+                    "SELECT id FROM famulor_calls WHERE status = 'failed'",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .filter_map(|r| r.get_by_name::<&str, _>("id").unwrap())
+                .collect::<Vec<_>>();
+            assert!(filtered.is_empty());
+
+            // Direct ID pushdown: GET /calls/call-1 returns single object.
+            let by_id = c
+                .select(
+                    "SELECT duration_sec FROM famulor_calls WHERE id = 'call-1'",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .filter_map(|r| r.get_by_name::<i32, _>("duration_sec").unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(by_id, vec![42]);
+
+            // Direct ID lookup returning 404 yields 0 rows rather than an error.
+            let missing = c
+                .select(
+                    "SELECT id FROM famulor_calls WHERE id = 'call-missing'",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .filter_map(|r| r.get_by_name::<&str, _>("id").unwrap())
+                .collect::<Vec<_>>();
+            assert!(missing.is_empty());
+
+            c.update(
+                r#"
+                  CREATE FOREIGN TABLE famulor_balance (
+                    minutes_balance integer,
+                    credits_balance double precision,
+                    currency text
+                  )
+                  SERVER famulor_server
+                  OPTIONS (
+                    object 'balance'
+                  )
+             "#,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            let currencies = c
+                .select("SELECT currency FROM famulor_balance", None, &[])
+                .unwrap()
+                .filter_map(|r| r.get_by_name::<&str, _>("currency").unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(currencies, vec!["EUR"]);
         });
     }
 
