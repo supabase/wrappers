@@ -50,7 +50,7 @@ select vault.create_secret(
   'AWS access key for Wrappers'  -- secret description
 );
 select vault.create_secret(
-  '<secret access key>'
+  '<secret access key>',
   'aws_secret_access_key',
   'AWS secret access key for Wrappers'
 );
@@ -380,7 +380,7 @@ A `create server` statement example:
 
         -- OAuth2 authentication settings
         oauth2_scope 'lakekeeper',
-        oauth2_server_uri 'http://keycloak:8080/realms/iceberg/protocol/openid-connect/token'
+        oauth2_server_uri 'http://keycloak:8080/realms/iceberg/protocol/openid-connect/token',
 
         -- Warehouse name
         warehouse 'warehouse',
@@ -408,7 +408,7 @@ A `create server` statement example:
 
         -- OAuth2 authentication settings
         oauth2_scope 'lakekeeper',
-        oauth2_server_uri 'http://keycloak:8080/realms/iceberg/protocol/openid-connect/token'
+        oauth2_server_uri 'http://keycloak:8080/realms/iceberg/protocol/openid-connect/token',
 
         -- Warehouse name
         warehouse 'warehouse',
