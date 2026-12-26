@@ -13,7 +13,6 @@ use std::ffi::c_void;
 use std::num::NonZeroUsize;
 use std::ptr;
 use thiserror::Error;
-use tokio::runtime::{Builder, Runtime};
 use uuid::Uuid;
 
 // ============================================================================
@@ -320,38 +319,15 @@ impl From<CreateRuntimeError> for ErrorReport {
     }
 }
 
-/// Create a Tokio async runtime
+/// Create an async runtime which keeps Postgres interrupts working
 ///
-/// Use this runtime to run async code in `block` mode. Run blocked code is
-/// required by Postgres callback functions which is fine because Postgres
-/// process is single-threaded.
-///
-/// For example,
-///
-/// ```rust,no_run
-/// # use supabase_wrappers::utils::CreateRuntimeError;
-/// # fn main() -> Result<(), CreateRuntimeError> {
-/// # use supabase_wrappers::prelude::create_async_runtime;
-/// # struct Client {
-/// # }
-/// # impl Client {
-/// #     async fn query(&self, _sql: &str) -> Result<(), ()> { Ok(()) }
-/// # }
-/// # let client = Client {};
-/// # let sql = "";
-/// let rt = create_async_runtime()?;
-///
-/// // client.query() is an async function returning a Result
-/// match rt.block_on(client.query(&sql)) {
-///     Ok(result) => { }
-///     Err(err) => { }
-/// }
-/// # Ok(())
-/// # }
-/// ```
+/// [`crate::runtime::Runtime::block_on`] keeps servicing Postgres interrupts
+/// while waiting, so query cancel, `statement_timeout` and
+/// `pg_terminate_backend()` still work when the remote side is unresponsive.
+/// See [`crate::runtime`] for details.
 #[inline]
-pub fn create_async_runtime() -> Result<Runtime, CreateRuntimeError> {
-    Ok(Builder::new_current_thread().enable_all().build()?)
+pub fn create_async_runtime() -> Result<crate::runtime::Runtime, CreateRuntimeError> {
+    Ok(crate::runtime::Runtime::new()?)
 }
 
 /// Get decrypted secret from Vault by secret ID or name

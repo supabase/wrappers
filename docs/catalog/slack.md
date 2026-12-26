@@ -17,6 +17,7 @@ The Slack Wrapper is a WebAssembly (Wasm) foreign data wrapper which allows you 
 
 | Version | Wasm Package URL                                                                                    | Checksum                                                           | Required Wrappers Version |
 | ------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ------------------------- |
+| 0.2.1   | `https://github.com/supabase/wrappers/releases/download/wasm_slack_fdw_v0.2.1/slack_fdw.wasm`       | `tbd`                                                              | >=0.5.0                   |
 | 0.2.0   | `https://github.com/supabase/wrappers/releases/download/wasm_slack_fdw_v0.2.0/slack_fdw.wasm`       | `bfb0d22ffea2092c049773302c049162a2a57ddc265da59a83116bf29ed40c3a` | >=0.5.0                   |
 | 0.1.0   | `https://github.com/supabase/wrappers/releases/download/wasm_slack_fdw_v0.1.0/slack_fdw.wasm`       | `5b022b441c0007e31d792ecb1341bfffed1c29cb865eb0c7969989dff0e8fdc3` | >=0.4.0                   |
 | 0.0.6   | `https://github.com/supabase/wrappers/releases/download/wasm_slack_fdw_v0.0.6/slack_fdw.wasm`       | `349cb556f87a0233e25eb608a77e840531bc87f1acf9916856268bdcdd9973e2` | >=0.4.0                   |
@@ -88,6 +89,7 @@ We need to provide Postgres with the credentials to access Slack and any additio
         fdw_package_url '{See: "Available Versions"}',
         fdw_package_checksum '{See: "Available Versions"}',
         fdw_package_version '{See: "Available Versions"}', -- eg: 0.1.0
+        api_url 'https://slack.com/api', -- optional
         api_token_id '<key_ID>', -- The Key ID from Vault
         workspace 'your-workspace' -- Optional workspace name
       );
@@ -103,6 +105,7 @@ We need to provide Postgres with the credentials to access Slack and any additio
         fdw_package_url '{See: "Available Versions"}',
         fdw_package_checksum '{See: "Available Versions"}',
         fdw_package_version '{See: "Available Versions"}', -- eg: 0.1.0
+        api_url 'https://slack.com/api', -- optional
         api_token 'xoxb-your-slack-token',
         workspace 'your-workspace' -- Optional workspace name
       );
@@ -115,6 +118,7 @@ The full list of server options are below:
     - `api_token`:Slack Bot User OAuth Token, required if not using Vault.
     - `api_token_id`: Vault secret key ID storing the Slack token, required if using Vault.
 - `workspace` - Slack workspace name, optional.
+- `api_url` - Slack API base URL, optional. Defaults to `https://slack.com/api`.
 
 
 ### Create a schema
@@ -522,6 +526,7 @@ This section describes important limitations and considerations when using this 
 - Messages older than the workspace retention policy are not accessible
 - Private channels require the `groups:history` and `groups:read` scopes
 - Direct messages require the `im:history` and `im:read` scopes
+- Column names must match the names in the entity tables above. Columns with any other name return NULL
 
 ## Troubleshooting
 

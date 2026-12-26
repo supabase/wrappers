@@ -97,7 +97,7 @@ fn json_value_to_cell(tgt_col: &Column, v: &JsonValue) -> LogflareFdwResult<Cell
     error_type = "LogflareFdwError"
 )]
 pub(crate) struct LogflareFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     base_url: Url,
     client: Option<ClientWithMiddleware>,
     scan_result: Vec<Row>,

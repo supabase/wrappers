@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
 
     #[pg_test]
@@ -269,46 +271,6 @@ mod tests {
                 results,
                 vec!["https://api.calendly.com/event_types/158ecbf6-79bb-4205-a5fc-a7fefa5883a2"]
             );
-
-            // Cal.com FDW test
-            c.update(
-                r#"CREATE SERVER cal_server
-                     FOREIGN DATA WRAPPER wasm_wrapper
-                     OPTIONS (
-                       fdw_package_url 'file://../../../target/wasm32-unknown-unknown/release/cal_fdw.wasm',
-                       fdw_package_name 'supabase:cal-fdw',
-                       fdw_package_version '>=0.1.0',
-                       api_url 'http://localhost:8096/cal',
-                       api_key '1234567890'
-                     )"#,
-                None,
-                &[],
-            )
-            .unwrap();
-            c.update(
-                r#"
-                  CREATE FOREIGN TABLE cal_my_profile (
-                    id bigint,
-                    username text,
-                    email text,
-                    attrs jsonb
-                  )
-                  SERVER cal_server
-                  OPTIONS (
-                    object 'my_profile'
-                  )
-             "#,
-                None,
-                &[],
-            )
-            .unwrap();
-
-            let results = c
-                .select("SELECT * FROM cal_my_profile", None, &[])
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<i64, _>("id").unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec![1234567]);
 
             // Cloudflare D1 FDW test
             c.update(
@@ -1028,5 +990,78 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(costs, vec![0.0435, 0.0294]);
         });
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER wasm_wrapper
+                         HANDLER wasm_fdw_handler VALIDATOR wasm_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+                        r#"CREATE SERVER clerk_server
+                         FOREIGN DATA WRAPPER wasm_wrapper
+                         OPTIONS (
+                           fdw_package_url 'file://../../../target/wasm32-unknown-unknown/release/clerk_fdw.wasm',
+                           fdw_package_name 'supabase:clerk-fdw',
+                           fdw_package_version '>=0.1.0',
+                           api_url 'http://127.0.0.1:{port}/clerk',
+                           api_key 'ccc'
+                         )"#
+                    ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE clerk_table (id text, attrs jsonb)
+                  SERVER clerk_server
+                  OPTIONS (
+                    object 'users',
+                    rowid_column 'id'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn wasm_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from clerk_table");
+    }
+
+    #[test]
+    fn wasm_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from clerk_table");
+    }
+
+    #[test]
+    fn wasm_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from clerk_table");
+    }
+
+    #[test]
+    fn wasm_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO clerk_table (id, attrs) VALUES ('x', '{}')");
+    }
+
+    #[test]
+    fn wasm_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO clerk_table (id, attrs) VALUES ('x', '{}')");
+    }
+
+    #[test]
+    fn wasm_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("INSERT INTO clerk_table (id, attrs) VALUES ('x', '{}')");
     }
 }

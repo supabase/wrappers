@@ -3,6 +3,9 @@
 mod tests {
     use pgrx::prelude::*;
 
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
+
     #[pg_test]
     fn airtable_smoketest() {
         Spi::connect_mut(|c| {
@@ -220,5 +223,57 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(results, vec!["three"]);
         });
+    }
+
+    /// Start an unrespnsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER airtable_wrapper
+                         HANDLER airtable_fdw_handler VALIDATOR airtable_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER airtable_server
+                         FOREIGN DATA WRAPPER airtable_wrapper
+                         OPTIONS (
+                            api_url 'http://127.0.0.1:{port}',
+                            api_key 'apiKey'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE airtable_table (id text)
+                  SERVER airtable_server
+                  OPTIONS (
+                    base_id 'baseID',
+                    table_id 'table-foo'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn airtable_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from airtable_table");
+    }
+
+    #[test]
+    fn airtable_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from airtable_table");
+    }
+
+    #[test]
+    fn airtable_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from airtable_table");
     }
 }

@@ -1,54 +1,21 @@
 //! Helper functions for Wrappers Memory Context management
 //!
+use std::ffi::c_void;
+use std::mem;
+use std::ptr;
 
 use pgrx::{
-    memcxt::PgMemoryContexts,
     pg_sys::{AsPgCStr, MemoryContext},
     prelude::*,
 };
 
-// Wrappers root memory context name
-const ROOT_MEMCTX_NAME: &str = "WrappersRootMemCtx";
-
-// search memory context by name under specified MemoryContext
-unsafe fn find_memctx_under(name: &str, under: PgMemoryContexts) -> Option<PgMemoryContexts> {
-    let mut ctx = unsafe { (*under.value()).firstchild };
-    while !ctx.is_null() {
-        if let Ok(ctx_name) = unsafe { std::ffi::CStr::from_ptr((*ctx).name).to_str() }
-            && ctx_name == name
-        {
-            return Some(PgMemoryContexts::For(ctx));
-        }
-        ctx = unsafe { (*ctx).nextchild };
-    }
-    None
-}
-
-// search for root memory context under CacheMemoryContext, create a new one if not exists
-unsafe fn ensure_root_wrappers_memctx() -> PgMemoryContexts {
+/// Create a child memory context
+pub(super) unsafe fn create_child_memctx(parent: MemoryContext, name: &str) -> MemoryContext {
     unsafe {
-        find_memctx_under(ROOT_MEMCTX_NAME, PgMemoryContexts::CacheMemoryContext).unwrap_or_else(
-            || {
-                let name = PgMemoryContexts::CacheMemoryContext.pstrdup(ROOT_MEMCTX_NAME);
-                let ctx = pg_sys::AllocSetContextCreateExtended(
-                    PgMemoryContexts::CacheMemoryContext.value(),
-                    name,
-                    pg_sys::ALLOCSET_DEFAULT_MINSIZE as usize,
-                    pg_sys::ALLOCSET_DEFAULT_INITSIZE as usize,
-                    pg_sys::ALLOCSET_DEFAULT_MAXSIZE as usize,
-                );
-                PgMemoryContexts::For(ctx)
-            },
-        )
-    }
-}
-
-pub(super) unsafe fn create_wrappers_memctx(name: &str) -> MemoryContext {
-    unsafe {
-        let mut root = ensure_root_wrappers_memctx();
-        let name = root.switch_to(|_| name.as_pg_cstr());
+        // The name must outlive the context, so allocate it in the parent.
+        let name = pg_sys::MemoryContextStrdup(parent, name.as_pg_cstr());
         pg_sys::AllocSetContextCreateExtended(
-            root.value(),
+            parent,
             name,
             pg_sys::ALLOCSET_DEFAULT_MINSIZE as usize,
             pg_sys::ALLOCSET_DEFAULT_INITSIZE as usize,
@@ -57,11 +24,58 @@ pub(super) unsafe fn create_wrappers_memctx(name: &str) -> MemoryContext {
     }
 }
 
-pub(super) unsafe fn delete_wrappers_memctx(ctx: MemoryContext) {
-    if !ctx.is_null() {
+/// Represents a boxed Rust value owned by a Postgres memory context, so that
+/// when the memory context is reset or deleted the value is also dropped.
+/// The value can also be dropped explicitly by calling [`ContextOwned::drop_value`].
+/// During an explicit drop the value is set to None to avoid double drops
+/// when the memory context is reset or deleted later. A new value can be
+/// created by calling [`ContextOwned::new_in`] to create the value in a
+/// specific memory context.
+pub(super) struct ContextOwned<T> {
+    /// The value owned by the memory context
+    value: Option<Box<T>>,
+
+    /// Callback run when the memory context is deleted/reset
+    callback: pg_sys::MemoryContextCallback,
+}
+
+impl<T> ContextOwned<T> {
+    /// Moves the `value` into a newly allocated owner on memory context `ctx`
+    pub(super) unsafe fn new_in(ctx: MemoryContext, value: T) -> *mut Self {
         unsafe {
-            pg_sys::pfree((*ctx).name as _);
-            pg_sys::MemoryContextDelete(ctx)
+            let owner = pg_sys::MemoryContextAlloc(ctx, mem::size_of::<Self>()) as *mut Self;
+            ptr::write(
+                owner,
+                Self {
+                    value: Some(Box::new(value)),
+                    callback: pg_sys::MemoryContextCallback {
+                        func: Some(drop_context_owned::<T>),
+                        arg: owner as *mut c_void,
+                        next: ptr::null_mut(),
+                    },
+                },
+            );
+            pg_sys::MemoryContextRegisterResetCallback(ctx, &raw mut (*owner).callback);
+            owner
         }
     }
+
+    /// Return a mutable reference to the owned value if it's not dropped yet,
+    /// `None` otherwise.
+    pub(super) unsafe fn get_mut<'a>(owner: *mut c_void) -> Option<&'a mut T> {
+        unsafe { (owner as *mut Self).as_mut()?.value.as_deref_mut() }
+    }
+
+    /// Drops the owned value if it hasn't already been dropped.
+    pub(super) unsafe fn drop_value(owner: *mut c_void) {
+        if let Some(owner) = unsafe { (owner as *mut Self).as_mut() } {
+            owner.value = None;
+        }
+    }
+}
+
+/// MemoryContextCallback which drops a [`ContextOwned`].
+#[pg_guard]
+unsafe extern "C-unwind" fn drop_context_owned<T>(owner: *mut c_void) {
+    unsafe { ContextOwned::<T>::drop_value(owner) }
 }

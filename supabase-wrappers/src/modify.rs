@@ -3,7 +3,7 @@ use pgrx::{
     FromDatum, IntoDatum, PgSqlErrorCode, debug2,
     list::List,
     memcxt::PgMemoryContexts,
-    pg_sys::{MemoryContext, MemoryContextData, Oid},
+    pg_sys::{MemoryContext, Oid},
     prelude::*,
     rel::PgRelation,
     tupdesc::PgTupleDesc,
@@ -17,7 +17,7 @@ use std::ptr;
 use crate::prelude::*;
 
 use super::instance;
-use super::memctx;
+use super::memctx::{self, ContextOwned};
 use super::polyfill;
 use super::utils;
 
@@ -182,8 +182,8 @@ struct FdwModifyState<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> {
     // foreign table options
     opts: HashMap<String, String>,
 
-    // temporary memory context per foreign table, created under Wrappers root
-    // memory context
+    // a memory context used during the callbacks to an FDW instance. It is a
+    // child of the executor's query context.
     tmp_ctx: MemoryContext,
     _phantom: PhantomData<E>,
 
@@ -233,25 +233,18 @@ impl<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> FdwModifyState<E, W> {
     }
 }
 
-impl<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> Drop for FdwModifyState<E, W> {
-    fn drop(&mut self) {
-        // drop foreign data wrapper instance
-        self.instance.take();
+/// Owner of the modify state. Its lifetime is tied to the executor's
+/// query context. See [`ContextOwned`] on how this works.
+type ModifyStateOwner<E, W> = ContextOwned<FdwModifyState<E, W>>;
 
-        // remove the allocated memory context
-        unsafe {
-            memctx::delete_wrappers_memctx(self.tmp_ctx);
-            self.tmp_ctx = ptr::null::<MemoryContextData>() as _;
-        }
+/// Extracts the modify state from `rinfo` and returns it
+unsafe fn get_modify_state<'a, E: Into<ErrorReport>, W: ForeignDataWrapper<E>>(
+    rinfo: *mut pg_sys::ResultRelInfo,
+) -> &'a mut FdwModifyState<E, W> {
+    match unsafe { ModifyStateOwner::<E, W>::get_mut((*rinfo).ri_FdwState) } {
+        Some(state) => state,
+        None => pgrx::error!("foreign modify state is not initialized"),
     }
-}
-
-// drop the modify state, so the inner fdw instance can be dropped too
-unsafe fn drop_fdw_modify_state<E: Into<ErrorReport>, W: ForeignDataWrapper<E>>(
-    fdw_state: *mut FdwModifyState<E, W>,
-) {
-    let boxed_fdw_state = unsafe { Box::from_raw(fdw_state) };
-    drop(boxed_fdw_state);
 }
 
 // find rowid column in relation description
@@ -463,10 +456,17 @@ pub(super) extern "C-unwind" fn begin_foreign_modify<
         }
         let private = private.unwrap();
 
-        // Create a fresh memory context for this execution.
-        // This ensures proper cleanup even when the query plan was cached.
+        // Create a fresh memory context for this execution, under the
+        // executor's query context so Postgres frees it however the query ends.
+        // This ensures proper cleanup in all cases like:
+        //
+        // * when the query plan was cached
+        // * when the query plan was not cached
+        // * when the query terminated normally
+        // * when the query was aborted due to a cancel or backend termination
+        let query_ctx = (*(*mtstate).ps.state).es_query_cxt;
         let ctx_name = format!("Wrappers_modify_{}", private.foreigntableid.to_u32());
-        let tmp_ctx = memctx::create_wrappers_memctx(&ctx_name);
+        let tmp_ctx = memctx::create_child_memctx(query_ctx, &ctx_name);
 
         // Create a fresh FDW instance from the foreign table ID.
         // This is done here (not in plan_foreign_modify) so that we always have
@@ -509,17 +509,10 @@ pub(super) extern "C-unwind" fn begin_foreign_modify<
         state.rowid_attno =
             pg_sys::ExecFindJunkAttributeInTlist((*subplan).targetlist, rowid_name_c);
 
-        // Box the state and call begin_modify
-        let state_ptr = Box::leak(Box::new(state));
-        let mut state = PgBox::<FdwModifyState<E, W>>::from_pg(state_ptr as _);
-
-        let result = state.begin_modify();
-        if result.is_err() {
-            drop_fdw_modify_state(state.as_ptr());
-            result.report_unwrap();
-        }
-
-        (*rinfo).ri_FdwState = state.into_pg() as _;
+        (*rinfo).ri_FdwState = ModifyStateOwner::new_in(query_ctx, state) as _;
+        get_modify_state::<E, W>(rinfo)
+            .begin_modify()
+            .report_unwrap();
     }
 }
 
@@ -535,19 +528,14 @@ pub(super) extern "C-unwind" fn exec_foreign_insert<
 ) -> *mut pg_sys::TupleTableSlot {
     debug2!("---> exec_foreign_insert");
     unsafe {
-        let mut state = PgBox::<FdwModifyState<E, W>>::from_pg(
-            (*rinfo).ri_FdwState as *mut FdwModifyState<E, W>,
-        );
-
-        let result = PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
-            let row = utils::tuple_table_slot_to_row(slot);
-            state.insert(&row)
-        });
-        if result.is_err() {
-            drop_fdw_modify_state(state.as_ptr());
-            (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;
-            result.report_unwrap();
+        let state = get_modify_state::<E, W>(rinfo);
+        {
+            PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
+                let row = utils::tuple_table_slot_to_row(slot);
+                state.insert(&row)
+            })
         }
+        .report_unwrap();
     }
 
     slot
@@ -576,23 +564,18 @@ pub(super) extern "C-unwind" fn exec_foreign_delete<
 ) -> *mut pg_sys::TupleTableSlot {
     debug2!("---> exec_foreign_delete");
     unsafe {
-        let mut state = PgBox::<FdwModifyState<E, W>>::from_pg(
-            (*rinfo).ri_FdwState as *mut FdwModifyState<E, W>,
-        );
-
-        let result = PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
-            let cell = get_rowid_cell(&state, plan_slot);
-            if let Some(rowid) = cell {
-                state.delete(&rowid)
-            } else {
-                Ok(())
-            }
-        });
-        if result.is_err() {
-            drop_fdw_modify_state(state.as_ptr());
-            (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;
-            result.report_unwrap();
+        let state = get_modify_state::<E, W>(rinfo);
+        {
+            PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
+                let cell = get_rowid_cell(state, plan_slot);
+                if let Some(rowid) = cell {
+                    state.delete(&rowid)
+                } else {
+                    Ok(())
+                }
+            })
         }
+        .report_unwrap();
     }
 
     slot
@@ -610,45 +593,40 @@ pub(super) extern "C-unwind" fn exec_foreign_update<
 ) -> *mut pg_sys::TupleTableSlot {
     debug2!("---> exec_foreign_update");
     unsafe {
-        let mut state = PgBox::<FdwModifyState<E, W>>::from_pg(
-            (*rinfo).ri_FdwState as *mut FdwModifyState<E, W>,
-        );
+        let state = get_modify_state::<E, W>(rinfo);
+        {
+            PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
+                let rowid_cell = get_rowid_cell(state, plan_slot);
+                if let Some(rowid) = rowid_cell {
+                    let mut new_row = utils::tuple_table_slot_to_row(plan_slot);
 
-        let result = PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
-            let rowid_cell = get_rowid_cell(&state, plan_slot);
-            if let Some(rowid) = rowid_cell {
-                let mut new_row = utils::tuple_table_slot_to_row(plan_slot);
+                    // remove junk attributes, including rowid attribute, from the new row
+                    // so we only keep the updated new attributes
+                    let tup_desc = PgTupleDesc::from_pg_copy((*slot).tts_tupleDescriptor);
+                    new_row.retain(|(col, _)| {
+                        let is_ft_col = tup_desc.iter().filter(|a| !a.attisdropped).any(|a| {
+                            let attr_name = pgrx::name_data_to_str(&a.attname);
+                            attr_name == col.as_str()
+                        });
 
-                // remove junk attributes, including rowid attribute, from the new row
-                // so we only keep the updated new attributes
-                let tup_desc = PgTupleDesc::from_pg_copy((*slot).tts_tupleDescriptor);
-                new_row.retain(|(col, _)| {
-                    let is_ft_col = tup_desc.iter().filter(|a| !a.attisdropped).any(|a| {
-                        let attr_name = pgrx::name_data_to_str(&a.attname);
-                        attr_name == col.as_str()
+                        #[cfg(not(feature = "pg13"))]
+                        {
+                            is_ft_col && state.rowid_name != col.as_str()
+                        }
+
+                        #[cfg(feature = "pg13")]
+                        {
+                            is_ft_col && state.update_cols.iter().any(|c| c == col.as_str())
+                        }
                     });
 
-                    #[cfg(not(feature = "pg13"))]
-                    {
-                        is_ft_col && state.rowid_name != col.as_str()
-                    }
-
-                    #[cfg(feature = "pg13")]
-                    {
-                        is_ft_col && state.update_cols.iter().any(|c| c == col.as_str())
-                    }
-                });
-
-                state.update(&rowid, &new_row)
-            } else {
-                Ok(())
-            }
-        });
-        if result.is_err() {
-            drop_fdw_modify_state(state.as_ptr());
-            (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;
-            result.report_unwrap();
+                    state.update(&rowid, &new_row)
+                } else {
+                    Ok(())
+                }
+            })
         }
+        .report_unwrap();
     }
 
     slot
@@ -664,18 +642,15 @@ pub(super) extern "C-unwind" fn end_foreign_modify<
 ) {
     debug2!("---> end_foreign_modify");
     unsafe {
-        let fdw_state = (*rinfo).ri_FdwState as *mut FdwModifyState<E, W>;
-        if fdw_state.is_null() {
+        let Some(state) = ModifyStateOwner::<E, W>::get_mut((*rinfo).ri_FdwState) else {
             return;
-        }
-
-        // the modify state is actually not allocated by PG, but we use 'from_pg()'
-        // here just to tell PgBox don't free the state, instead we will handle
-        // drop the state by ourselves
-        let mut state = PgBox::<FdwModifyState<E, W>>::from_pg(fdw_state);
+        };
         let result = state.end_modify();
-        drop_fdw_modify_state(state.as_ptr());
-        (*rinfo).ri_FdwState = ptr::null::<FdwModifyState<E, W>>() as _;
+
+        // Explicitly drop the state to not wait for the cleanup during
+        // memory context deletion.
+        ModifyStateOwner::<E, W>::drop_value((*rinfo).ri_FdwState);
+        (*rinfo).ri_FdwState = ptr::null_mut();
 
         result.report_unwrap();
     }

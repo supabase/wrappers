@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use supabase_wrappers::prelude::*;
 
-use super::{DuckdbFdwError, DuckdbFdwResult};
+use super::{DuckdbFdwError, DuckdbFdwResult, duckdb_fdw::DuckDBCellFormatter};
 
 type ServerOptions = HashMap<String, String>;
 
@@ -65,13 +65,29 @@ impl ServerType {
         matches!(self, Self::MotherDuck)
     }
 
+    // Settings that must be applied before anything else in the init batch.
+    // Loading an extension initializes the secret manager, and DuckDB refuses to
+    // change secret manager settings afterwards.
+    pub(super) fn get_presettings_sql(&self) -> &'static str {
+        match self {
+            // MotherDuck manages its own credentials and creates no DuckDB secret.
+            Self::MotherDuck => "",
+            // Keep secrets in memory only. Required since DuckDB 1.5, where the
+            // secret manager lazily initializes its on-disk storage: without this,
+            // 'create secret' fails once 'disabled_filesystems' has been set.
+            _ => "set allow_persistent_secrets=false;",
+        }
+    }
+
+    // All extensions need to be loaded explicitly, since relying on DuckDB's autoloading is blocked
+    // when filesystem access is not allowed.
     pub(super) fn get_duckdb_extension_sql(&self) -> &'static str {
         match self {
             Self::Iceberg | Self::S3Tables | Self::R2Catalog | Self::Polaris | Self::Lakekeeper => {
-                "install iceberg;load iceberg;"
+                "install httpfs;load httpfs;install iceberg;load iceberg;"
             }
             Self::MotherDuck => "install md;load md;",
-            _ => "",
+            _ => "install httpfs;load httpfs;",
         }
     }
 
@@ -120,7 +136,7 @@ impl ServerType {
                 (key, value)
             })
             .filter(|(k, _)| param_list.contains(&k.as_str()))
-            .map(|(k, v)| format!("{} '{}'", k, v.replace("'", "''")))
+            .map(|(k, v)| format!("{} '{}'", k, DuckDBCellFormatter.sanitize(&v)))
             .collect::<Vec<_>>()
             .join(",")
     }
@@ -168,7 +184,7 @@ impl ServerType {
                 }
                 .expect("motherduck_token is required");
 
-                let sanitized_token = format!("'{}'", token.replace("'", "''"));
+                let sanitized_token = format!("'{}'", DuckDBCellFormatter.sanitize(&token));
                 vec![
                     ("motherduck_token", sanitized_token),
                     ("motherduck_attach_mode", "'single'".to_string()),
@@ -221,7 +237,7 @@ impl ServerType {
                 )
             }
             Self::MotherDuck => {
-                let database = require_option("database", svr_opts)?.replace("'", "''");
+                let database = DuckDBCellFormatter.sanitize(require_option("database", svr_opts)?);
                 let db_name = self.as_str();
                 format!("attach 'md:{database}' as {db_name};")
             }

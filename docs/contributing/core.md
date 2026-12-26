@@ -34,13 +34,37 @@ cargo pgrx test --features "all_fdws pg15"
 
 You can also run the native or Wasm FDW tests individually:
 
-```base
+```bash
 # run native FDW tests only
 cargo pgrx test --features "native_fdws pg15"
 
 # or run Wasm FDW tests only
 cargo pgrx test --features "wasm_fdw pg15"
 ```
+
+#### Mock tests
+
+Some FDWs have mock tests in a `tests/mock.rs` file of their crate, which `cargo pgrx test` doesn't run.
+They are plain `cargo test` tests that connect to a running Postgres with `wrappers` installed and point the FDW
+at WireMock (started by the compose file above), which serves the stubs in `wrappers/dockerfiles/wiremock/mappings/<name>/`.
+The tests fail if either of these is not set:
+
+- `WRAPPERS_MOCK_DB_CONNECTION_INFO`: libpq connection string of the Postgres
+- `WIREMOCK_URI`: base URL of WireMock
+
+```bash
+cargo pgrx install --features "wasm_fdw pg15" --pg-config $(cargo pgrx info pg-config pg15)
+cargo pgrx start pg15
+cd ..
+WRAPPERS_MOCK_DB_CONNECTION_INFO="host=localhost port=28815 user=$USER dbname=postgres" \
+WIREMOCK_URI="http://localhost:8097" \
+  cargo test -p cal_fdw --test mock
+```
+
+To add mock tests for another FDW, put its stubs in `wrappers/dockerfiles/wiremock/mappings/<name>/` and its tests in
+`tests/mock.rs` of its crate, with `postgres` and `ureq` as dev-dependencies. Shared helpers are in
+`wrappers/tests/utils/mod.rs`; include them with a `#[path]` relative to `tests/mock.rs`. See `cal_fdw` for an example.
+CI runs the mock tests from `.github/workflows/test_wrappers.yml`.
 
 ### Interactive PSQL Development
 

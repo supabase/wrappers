@@ -13,7 +13,7 @@ use supabase_wrappers::prelude::*;
 
 #[derive(Debug)]
 pub(super) struct FdwHost {
-    pub rt: Runtime,
+    pub rt: supabase_wrappers::runtime::Runtime,
     pub svr_opts: HashMap<String, String>,
     pub tbl_opts: HashMap<String, String>,
     pub import_schema_opts: HashMap<String, String>,
@@ -35,7 +35,7 @@ impl FdwHost {
     const SORT_REP: u32 = 7000;
     const LIMIT_REP: u32 = 8000;
 
-    pub(super) fn new(rt: Runtime) -> Self {
+    pub(super) fn new(rt: supabase_wrappers::runtime::Runtime) -> Self {
         Self {
             rt,
             svr_opts: HashMap::new(),

@@ -4,12 +4,12 @@
 //! aggregate pushdown to foreign data sources.
 
 use pgrx::pg_sys::panic::ErrorReport;
-use pgrx::{PgBox, debug2, pg_guard, pg_sys};
+use pgrx::{debug2, pg_guard, pg_sys};
 use std::ptr;
 
 use crate::interface::{Aggregate, AggregateKind, Column};
 use crate::prelude::ForeignDataWrapper;
-use crate::scan::FdwState;
+use crate::scan::get_scan_state;
 
 /// Helper to iterate over a pg_sys::List using raw pointer access.
 /// Returns an iterator over pointers to the list elements.
@@ -298,7 +298,7 @@ pub(super) extern "C-unwind" fn get_foreign_upper_paths<
             return;
         }
 
-        let mut state = PgBox::<FdwState<E, W>>::from_pg(fdw_private as _);
+        let state = get_scan_state::<E, W>(fdw_private);
 
         // Check if FDW supports any aggregates
         let supported = W::supported_aggregates();
@@ -368,7 +368,7 @@ pub(super) extern "C-unwind" fn get_foreign_upper_paths<
         // get_foreign_plan can find it when building the plan for this path.
         // This is the critical fix: previously fdw_private was null, so aggregates
         // were extracted but never passed through to the executor.
-        (*output_rel).fdw_private = state.into_pg() as _;
+        (*output_rel).fdw_private = fdw_private;
 
         // Create the foreign upper path
         let path = pg_sys::create_foreign_upper_path(

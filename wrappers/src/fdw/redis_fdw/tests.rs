@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::pg_test;
     use pgrx::prelude::*;
     use redis::Client;
@@ -397,5 +399,56 @@ mod tests {
                 ]
             );
         });
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER redis_wrapper
+                         HANDLER redis_fdw_handler VALIDATOR redis_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER redis_server
+                         FOREIGN DATA WRAPPER redis_wrapper
+                         OPTIONS (
+                           conn_url 'redis://127.0.0.1:{port}'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE redis_table (element text)
+                  SERVER redis_server
+                  OPTIONS (
+                    src_type 'list',
+                    src_key 'list'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn redis_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from redis_table");
+    }
+
+    #[test]
+    fn redis_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from redis_table");
+    }
+
+    #[test]
+    fn redis_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from redis_table");
     }
 }

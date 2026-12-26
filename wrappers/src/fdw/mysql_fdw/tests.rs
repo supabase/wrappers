@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use mysql_async::{Error as MySqlError, Pool, prelude::*};
     use pgrx::prelude::*;
     use supabase_wrappers::prelude::create_async_runtime;
@@ -46,9 +48,9 @@ mod tests {
         exec_mysql_query("TRUNCATE TABLE testdb.users");
         exec_mysql_query(
             r#"INSERT INTO testdb.users (name, email, country_code, active, age, score, rating, salary, balance, birth_date, metadata, created_at) VALUES
-                ('Alice', 'alice@example.com', 'US', TRUE, 30, 85, 4.5, 75000.50, 120.50, '1995-03-15', '{\"role\": \"admin\", \"level\": 5}', '2026-03-01 10:00:00'),
-                ('Bob', 'bob@example.com', 'GB', FALSE, 41, 72, 3.5, 52000.75, 88.25, '1984-07-22', '{\"role\": \"user\", \"level\": 2}', '2026-03-02 11:30:00'),
-                ('Carol', 'carol@example.com', 'FR', TRUE, 27, 91, 5.0, 98000.00, 999.99, '1998-11-30', '{\"role\": \"editor\", \"level\": 3}', '2026-03-03 09:15:00'),
+                ('Alice', 'alice@example.com', 'US', TRUE, 30, 85, 4.5, 75000.50, 120.50, '1995-03-15', '{"role": "admin", "level": 5}', '2026-03-01 10:00:00'),
+                ('Bob', 'bob@example.com', 'GB', FALSE, 41, 72, 3.5, 52000.75, 88.25, '1984-07-22', '{"role": "user", "level": 2}', '2026-03-02 11:30:00'),
+                ('Carol', 'carol@example.com', 'FR', TRUE, 27, 91, 5.0, 98000.00, 999.99, '1998-11-30', '{"role": "editor", "level": 3}', '2026-03-03 09:15:00'),
                 ('Dave', 'dave@example.com', NULL, TRUE, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '2026-03-04 14:45:00')"#,
         );
     }
@@ -850,5 +852,190 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(names, vec!["Alice", "Bob", "Carol", "Dave"]);
         });
+    }
+
+    #[pg_test]
+    fn mysql_sanitize_input() {
+        use crate::fdw::mysql_fdw::mysql_fdw::MysqlCellFormatter;
+        use supabase_wrappers::prelude::{Cell, CellFormatter};
+
+        let mut fmt = MysqlCellFormatter;
+
+        // quote is doubled, which works with and without NO_BACKSLASH_ESCAPES
+        assert_eq!(fmt.fmt_cell(&Cell::String("a'b".into())), "'a''b'");
+
+        // backslash is escaped too, so it cannot consume the closing quote
+        assert_eq!(fmt.fmt_cell(&Cell::String(r"abc\".into())), r"'abc\\'");
+        assert_eq!(fmt.fmt_cell(&Cell::String(r"a\'b".into())), r"'a\\''b'");
+        assert_eq!(
+            fmt.fmt_cell(&Cell::String(r"\' or 1=1 -- ".into())),
+            r"'\\'' or 1=1 -- '"
+        );
+
+        // every array element is quoted and escaped, NULL stays NULL
+        assert_eq!(
+            fmt.fmt_cell(&Cell::StringArray(vec![
+                Some("a".into()),
+                None,
+                Some("b'c".into())
+            ])),
+            "['a',null,'b''c']"
+        );
+    }
+
+    fn exec_mysql(queries: &[&str]) {
+        let rt = create_async_runtime().expect("failed to create runtime");
+        let pool = Pool::new("mysql://root:password@localhost:3306/testdb");
+        rt.block_on(async {
+            let mut conn = pool.get_conn().await?;
+            for sql in queries {
+                conn.query_drop(*sql).await?;
+            }
+            Ok::<_, MySqlError>(())
+        })
+        .expect("failed to execute query");
+    }
+
+    #[pg_test]
+    fn mysql_no_backslash_escapes() {
+        exec_mysql(&[
+            "SET GLOBAL sql_mode = REPLACE(@@GLOBAL.sql_mode, 'NO_BACKSLASH_ESCAPES', '')",
+            "DROP TABLE IF EXISTS testdb.escapes",
+            "CREATE TABLE testdb.escapes (id BIGINT PRIMARY KEY, val VARCHAR(100) NOT NULL)",
+            // rows: a\b, a'b, \' or 1=1 --
+            r"INSERT INTO testdb.escapes VALUES (1, 'a\\b'), (2, 'a''b'), (3, '\\'' or 1=1 -- ')",
+            // new sessions, including the FDW's, now start with NO_BACKSLASH_ESCAPES
+            "SET GLOBAL sql_mode = CONCAT(@@GLOBAL.sql_mode, ',NO_BACKSLASH_ESCAPES')",
+        ]);
+
+        Spi::connect_mut(|c| {
+            c.update(
+                r#"CREATE FOREIGN DATA WRAPPER mysql_wrapper
+                    HANDLER mysql_fdw_handler VALIDATOR mysql_fdw_validator"#,
+                None,
+                &[],
+            )
+            .expect("failed to create foreign data wrapper");
+            c.update(
+                r#"CREATE SERVER mysql_server
+                     FOREIGN DATA WRAPPER mysql_wrapper
+                     OPTIONS (
+                       conn_string 'mysql://root:password@localhost:3306/testdb'
+                     )"#,
+                None,
+                &[],
+            )
+            .expect("failed to create server");
+            c.update(
+                r#"CREATE FOREIGN TABLE escapes (id bigint, val text)
+                     SERVER mysql_server
+                     OPTIONS (table 'escapes', rowid_column 'id')"#,
+                None,
+                &[],
+            )
+            .expect("failed to create foreign table");
+
+            let ids = |c: &pgrx::spi::SpiClient<'_>, filter: &str| -> Vec<i64> {
+                c.select(
+                    &format!("SELECT id FROM escapes WHERE val = {filter} ORDER BY id"),
+                    None,
+                    &[],
+                )
+                .expect("failed to select")
+                .filter_map(|r| r.get_by_name::<i64, _>("id").unwrap())
+                .collect()
+            };
+
+            // values with a backslash or a quote match exactly one row
+            assert_eq!(ids(c, r"$$a\b$$"), vec![1]);
+            assert_eq!(ids(c, "$$a'b$$"), vec![2]);
+
+            // an injection attempt is just a value: it matches its own row, not all rows
+            assert_eq!(ids(c, r"$$\' or 1=1 -- $$"), vec![3]);
+
+            // an inserted value is stored as written, not with doubled backslashes
+            c.update(
+                r"INSERT INTO escapes (id, val) VALUES (4, $$c:\tmp\'x$$)",
+                None,
+                &[],
+            )
+            .expect("failed to insert");
+            let val = c
+                .select("SELECT val FROM escapes WHERE id = 4", None, &[])
+                .expect("failed to select")
+                .next()
+                .and_then(|r| r.get_by_name::<String, _>("val").unwrap());
+            assert_eq!(val.as_deref(), Some(r"c:\tmp\'x"));
+        });
+
+        exec_mysql(&[
+            "SET GLOBAL sql_mode = REPLACE(@@GLOBAL.sql_mode, 'NO_BACKSLASH_ESCAPES', '')",
+        ]);
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        let server = UnresponsiveServer::start();
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER mysql_wrapper
+                         HANDLER mysql_fdw_handler VALIDATOR mysql_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER mysql_server
+                         FOREIGN DATA WRAPPER mysql_wrapper
+                         OPTIONS (
+                           conn_string 'mysql://root:password@127.0.0.1:{port}/testdb'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE mysql_table (id bigint)
+                  SERVER mysql_server
+                  OPTIONS (table 'users', rowid_column 'id')
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn mysql_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from mysql_table");
+    }
+
+    #[test]
+    fn mysql_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from mysql_table");
+    }
+
+    #[test]
+    fn mysql_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from mysql_table");
+    }
+
+    #[test]
+    fn mysql_insert_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("INSERT INTO mysql_table (id) VALUES (1)");
+    }
+
+    #[test]
+    fn mysql_insert_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("INSERT INTO mysql_table (id) VALUES (1)");
+    }
+
+    #[test]
+    fn mysql_insert_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("INSERT INTO mysql_table (id) VALUES (1)");
     }
 }

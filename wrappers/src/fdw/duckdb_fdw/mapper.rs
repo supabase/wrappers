@@ -19,7 +19,34 @@ use supabase_wrappers::prelude::*;
 
 use super::{DuckdbFdwError, DuckdbFdwResult};
 
-fn array_ref_to_json_cell(arr: &ArrayRef) -> DuckdbFdwResult<Option<Cell>> {
+/// A DuckDB field value read on a worker thread, before it is converted to a
+/// wrappers cell on the backend's main thread. Building some cells (numeric,
+/// date, timestamp, bytea) calls into Postgres, which is only allowed on the
+/// main thread.
+pub(super) enum RawCell {
+    Bool(bool),
+    I8(i8),
+    I16(i16),
+    F32(f32),
+    I32(i32),
+    F64(f64),
+    I64(i64),
+    Numeric(f64),
+    String(String),
+    /// days since Unix epoch
+    Date(i64),
+    /// microseconds since midnight
+    Time(i64),
+    /// microseconds since Unix epoch
+    Timestamp(i64),
+    /// microseconds since Unix epoch
+    Timestamptz(i64),
+    Json(JsonValue),
+    Bytea(Vec<u8>),
+    Uuid(Uuid),
+}
+
+fn array_ref_to_json(arr: &ArrayRef) -> DuckdbFdwResult<Option<RawCell>> {
     let batch = RecordBatch::try_from_iter(vec![("dummy", arr.clone())])?;
     let mut buf = Vec::with_capacity(1024);
     let mut writer = ArrayWriter::new(&mut buf);
@@ -27,138 +54,108 @@ fn array_ref_to_json_cell(arr: &ArrayRef) -> DuckdbFdwResult<Option<Cell>> {
     writer.finish()?;
     let json = serde_json::from_slice::<JsonValue>(&buf)?;
     let val = json.pointer("/0/dummy").cloned().unwrap_or_default();
-    Ok(Some(Cell::Json(JsonB(val))))
+    Ok(Some(RawCell::Json(val)))
 }
 
-fn array_to_json_cell(arr: impl Array + Clone + 'static) -> DuckdbFdwResult<Option<Cell>> {
+fn array_to_json(arr: impl Array + Clone + 'static) -> DuckdbFdwResult<Option<RawCell>> {
     let arr: ArrayRef = Arc::new(arr.clone());
-    array_ref_to_json_cell(&arr)
+    array_ref_to_json(&arr)
 }
 
-// convert a DuckDB field to a wrappers cell
-pub(super) fn map_cell(
+/// Reads a DuckDB field. Doesn't call into Postgres, so it can run on a
+/// worker thread.
+pub(super) fn read_cell(
     src_row: &duckdb::Row<'_>,
     col_idx: usize,
-    tgt_col: &Column,
-) -> DuckdbFdwResult<Option<Cell>> {
-    let ret = match tgt_col.type_oid {
-        pg_sys::BOOLOID => src_row
-            .get::<_, Option<bool>>(col_idx)
-            .map(|v| v.map(Cell::Bool))
-            .map_err(|e| e.into()),
-        pg_sys::CHAROID => src_row
-            .get::<_, Option<i8>>(col_idx)
-            .map(|v| v.map(Cell::I8))
-            .map_err(|e| e.into()),
-        pg_sys::INT2OID => src_row
-            .get::<_, Option<i16>>(col_idx)
-            .map(|v| v.map(Cell::I16))
-            .map_err(|e| e.into()),
-        pg_sys::FLOAT4OID => src_row
-            .get::<_, Option<f32>>(col_idx)
-            .map(|v| v.map(Cell::F32))
-            .map_err(|e| e.into()),
-        pg_sys::INT4OID => src_row
-            .get::<_, Option<i32>>(col_idx)
-            .map(|v| v.map(Cell::I32))
-            .map_err(|e| e.into()),
-        pg_sys::FLOAT8OID => src_row
-            .get::<_, Option<f64>>(col_idx)
-            .map(|v| v.map(Cell::F64))
-            .map_err(|e| e.into()),
-        pg_sys::INT8OID => src_row
-            .get::<_, Option<i64>>(col_idx)
-            .map(|v| v.map(Cell::I64))
-            .map_err(|e| e.into()),
-        pg_sys::NUMERICOID => {
-            let v = src_row.get::<_, Option<f64>>(col_idx)?;
-            match v {
-                Some(v) => {
-                    let cell = pgrx::AnyNumeric::try_from(v).map(Cell::Numeric)?;
-                    Ok(Some(cell))
-                }
-                None => Ok(None),
-            }
-        }
+    type_oid: pg_sys::Oid,
+    col_name: &str,
+) -> DuckdbFdwResult<Option<RawCell>> {
+    let ret = match type_oid {
+        pg_sys::BOOLOID => src_row.get::<_, Option<bool>>(col_idx)?.map(RawCell::Bool),
+        pg_sys::CHAROID => src_row.get::<_, Option<i8>>(col_idx)?.map(RawCell::I8),
+        pg_sys::INT2OID => src_row.get::<_, Option<i16>>(col_idx)?.map(RawCell::I16),
+        pg_sys::FLOAT4OID => src_row.get::<_, Option<f32>>(col_idx)?.map(RawCell::F32),
+        pg_sys::INT4OID => src_row.get::<_, Option<i32>>(col_idx)?.map(RawCell::I32),
+        pg_sys::FLOAT8OID => src_row.get::<_, Option<f64>>(col_idx)?.map(RawCell::F64),
+        pg_sys::INT8OID => src_row.get::<_, Option<i64>>(col_idx)?.map(RawCell::I64),
+        pg_sys::NUMERICOID => src_row
+            .get::<_, Option<f64>>(col_idx)?
+            .map(RawCell::Numeric),
         pg_sys::TEXTOID => src_row
-            .get::<_, Option<String>>(col_idx)
-            .map(|v| v.map(Cell::String))
-            .map_err(|e| e.into()),
-        pg_sys::DATEOID => src_row
-            .get::<_, Option<i64>>(col_idx)
-            .map(|v| {
-                v.map(|v| {
-                    let ts = to_timestamp((v * 86_400) as f64);
-                    Cell::Date(pgrx::prelude::Date::from(ts))
-                })
-            })
-            .map_err(|e| e.into()),
-        pg_sys::TIMEOID => {
-            let cell = if let Some(tm) = src_row.get::<_, Option<i64>>(col_idx)? {
-                let tm = Time::try_from(tm).map_err(|_| DateTimeConversionError::FieldOverflow)?;
-                Some(Cell::Time(tm))
-            } else {
-                None
-            };
-            Ok(cell)
-        }
+            .get::<_, Option<String>>(col_idx)?
+            .map(RawCell::String),
+        pg_sys::DATEOID => src_row.get::<_, Option<i64>>(col_idx)?.map(RawCell::Date),
+        pg_sys::TIMEOID => src_row.get::<_, Option<i64>>(col_idx)?.map(RawCell::Time),
         pg_sys::TIMESTAMPOID => src_row
-            .get::<_, Option<i64>>(col_idx)
-            .map(|v| {
-                v.map(|v| {
-                    let ts = to_timestamp((v / 1_000_000) as _);
-                    Cell::Timestamp(ts.to_utc())
-                })
-            })
-            .map_err(|e| e.into()),
+            .get::<_, Option<i64>>(col_idx)?
+            .map(RawCell::Timestamp),
         pg_sys::TIMESTAMPTZOID => src_row
-            .get::<_, Option<i64>>(col_idx)
-            .map(|v| {
-                v.map(|v| {
-                    let ts = to_timestamp((v / 1_000_000) as _);
-                    Cell::Timestamptz(ts)
-                })
-            })
-            .map_err(|e| e.into()),
+            .get::<_, Option<i64>>(col_idx)?
+            .map(RawCell::Timestamptz),
         pg_sys::JSONBOID => {
             let v = src_row.get_ref::<_>(col_idx)?;
-            match v {
+            return match v {
                 ValueRef::Null => Ok(None),
                 ValueRef::List(arr, _) => match arr {
-                    ListType::Regular(arr) => array_to_json_cell(arr.clone()),
-                    ListType::Large(arr) => array_to_json_cell(arr.clone()),
+                    ListType::Regular(arr) => array_to_json(arr.clone()),
+                    ListType::Large(arr) => array_to_json(arr.clone()),
                 },
                 ValueRef::Enum(arr, _) => match arr {
-                    EnumType::UInt8(arr) => array_to_json_cell(arr.clone()),
-                    EnumType::UInt16(arr) => array_to_json_cell(arr.clone()),
-                    EnumType::UInt32(arr) => array_to_json_cell(arr.clone()),
+                    EnumType::UInt8(arr) => array_to_json(arr.clone()),
+                    EnumType::UInt16(arr) => array_to_json(arr.clone()),
+                    EnumType::UInt32(arr) => array_to_json(arr.clone()),
                 },
-                ValueRef::Struct(arr, _) => array_to_json_cell(arr.clone()),
-                ValueRef::Array(arr, _) => array_to_json_cell(arr.clone()),
-                ValueRef::Map(arr, _) => array_to_json_cell(arr.clone()),
-                ValueRef::Union(arr, _) => array_ref_to_json_cell(arr),
-                _ => return Err(DuckdbFdwError::UnsupportedColumnType(tgt_col.name.clone())),
-            }
+                ValueRef::Struct(arr, _) => array_to_json(arr.clone()),
+                ValueRef::Array(arr, _) => array_to_json(arr.clone()),
+                ValueRef::Map(arr, _) => array_to_json(arr.clone()),
+                ValueRef::Union(arr, _) => array_ref_to_json(arr),
+                _ => Err(DuckdbFdwError::UnsupportedColumnType(col_name.to_string())),
+            };
         }
         pg_sys::BYTEAOID => src_row
-            .get::<_, Option<Vec<u8>>>(col_idx)
-            .map(|v| v.map(|data| Cell::Bytea(varlena::rust_byte_slice_to_bytea(&data).into_pg())))
-            .map_err(|e| e.into()),
-        pg_sys::UUIDOID => {
-            let cell = if let Some(uuid_str) = src_row.get::<_, Option<String>>(col_idx)? {
-                let uuid = Uuid::parse_str(&uuid_str)?;
-                Some(Cell::Uuid(pgrx::Uuid::from_bytes(*uuid.as_bytes())))
-            } else {
-                None
-            };
-            Ok(cell)
-        }
-        _ => return Err(DuckdbFdwError::UnsupportedColumnType(tgt_col.name.clone())),
-    }?;
+            .get::<_, Option<Vec<u8>>>(col_idx)?
+            .map(RawCell::Bytea),
+        pg_sys::UUIDOID => match src_row.get::<_, Option<String>>(col_idx)? {
+            Some(uuid_str) => Some(RawCell::Uuid(Uuid::parse_str(&uuid_str)?)),
+            None => None,
+        },
+        _ => return Err(DuckdbFdwError::UnsupportedColumnType(col_name.to_string())),
+    };
     Ok(ret)
 }
 
-// map DuckDB column type to Postgres column type
+/// Converts a DuckDB field to a wrappers cell. Must run on the backend's main
+/// thread, as some conversions call into Postgres.
+pub(super) fn to_cell(raw: Option<RawCell>) -> DuckdbFdwResult<Option<Cell>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let cell = match raw {
+        RawCell::Bool(v) => Cell::Bool(v),
+        RawCell::I8(v) => Cell::I8(v),
+        RawCell::I16(v) => Cell::I16(v),
+        RawCell::F32(v) => Cell::F32(v),
+        RawCell::I32(v) => Cell::I32(v),
+        RawCell::F64(v) => Cell::F64(v),
+        RawCell::I64(v) => Cell::I64(v),
+        RawCell::Numeric(v) => Cell::Numeric(pgrx::AnyNumeric::try_from(v)?),
+        RawCell::String(v) => Cell::String(v),
+        RawCell::Date(v) => {
+            let ts = to_timestamp((v * 86_400) as f64);
+            Cell::Date(pgrx::prelude::Date::from(ts))
+        }
+        RawCell::Time(v) => {
+            Cell::Time(Time::try_from(v).map_err(|_| DateTimeConversionError::FieldOverflow)?)
+        }
+        RawCell::Timestamp(v) => Cell::Timestamp(to_timestamp((v / 1_000_000) as _).to_utc()),
+        RawCell::Timestamptz(v) => Cell::Timestamptz(to_timestamp((v / 1_000_000) as _)),
+        RawCell::Json(v) => Cell::Json(JsonB(v)),
+        RawCell::Bytea(v) => Cell::Bytea(varlena::rust_byte_slice_to_bytea(&v).into_pg()),
+        RawCell::Uuid(v) => Cell::Uuid(pgrx::Uuid::from_bytes(*v.as_bytes())),
+    };
+    Ok(Some(cell))
+}
+
 pub(super) fn map_column_type(
     tbl_name: &str,
     col_name: &str,

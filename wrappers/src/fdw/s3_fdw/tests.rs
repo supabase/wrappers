@@ -1,6 +1,8 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    #[cfg(test)]
+    use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
 
     #[pg_test]
@@ -251,5 +253,105 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(results, vec![(1, "Braund, Mr. Owen Harris")]);
         });
+    }
+
+    /// Start an unresponsive server and create a foreign table.
+    #[cfg(test)]
+    fn setup_unresponsive_server() -> UnresponsiveServer {
+        setup_server(UnresponsiveServer::start())
+    }
+
+    /// Start a server which answers the initial `GetObject` with headers
+    /// only and stalls every following request (Parquet footer/range reads),
+    /// so cancellation is exercised inside the Parquet reader futures.
+    #[cfg(test)]
+    fn setup_staged_parquet_server() -> UnresponsiveServer {
+        setup_server(UnresponsiveServer::start_staged(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nContent-Type: application/octet-stream\r\n\r\n",
+        ))
+    }
+
+    #[cfg(test)]
+    fn setup_server(server: UnresponsiveServer) -> UnresponsiveServer {
+        let port = server.port;
+
+        server.execute(
+            r#"CREATE FOREIGN DATA WRAPPER s3_wrapper
+                         HANDLER s3_fdw_handler VALIDATOR s3_fdw_validator"#,
+        );
+
+        server.execute(&format!(
+            r#"CREATE SERVER s3_server
+                         FOREIGN DATA WRAPPER s3_wrapper
+                         OPTIONS (
+                           aws_access_key_id 'admin',
+                           aws_secret_access_key 'password',
+                           aws_region 'us-east-1',
+                           endpoint_url 'http://127.0.0.1:{port}',
+                           path_style_url 'true'
+                         )"#
+        ));
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE s3_table (name text)
+                  SERVER s3_server
+                  OPTIONS (
+                    uri 's3://warehouse/test_data.csv',
+                    format 'csv',
+                    has_header 'true',
+                    delimiter ','
+                  )
+             "#,
+        );
+
+        server.execute(
+            r#"
+                  CREATE FOREIGN TABLE s3_parquet_table (name text)
+                  SERVER s3_server
+                  OPTIONS (
+                    uri 's3://warehouse/test_data.parquet',
+                    format 'parquet'
+                  )
+             "#,
+        );
+
+        server
+    }
+
+    #[test]
+    fn s3_backend_cancellable() {
+        let server = setup_unresponsive_server();
+        server.assert_cancellable("SELECT * from s3_table");
+    }
+
+    #[test]
+    fn s3_backend_terminable() {
+        let server = setup_unresponsive_server();
+        server.assert_terminable("SELECT * from s3_table");
+    }
+
+    #[test]
+    fn s3_backend_statement_timeout() {
+        let server = setup_unresponsive_server();
+        server.assert_statement_timeout("SELECT * from s3_table");
+    }
+
+    #[test]
+    fn s3_parquet_backend_cancellable() {
+        let server = setup_staged_parquet_server();
+        server.assert_cancellable("SELECT * from s3_parquet_table");
+    }
+
+    #[test]
+    fn s3_parquet_backend_terminable() {
+        let server = setup_staged_parquet_server();
+        server.assert_terminable("SELECT * from s3_parquet_table");
+    }
+
+    #[test]
+    fn s3_parquet_backend_statement_timeout() {
+        let server = setup_staged_parquet_server();
+        server.assert_statement_timeout("SELECT * from s3_parquet_table");
     }
 }

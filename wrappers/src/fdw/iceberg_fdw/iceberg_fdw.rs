@@ -43,7 +43,7 @@ use crate::stats;
     error_type = "IcebergFdwError"
 )]
 pub(crate) struct IcebergFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     mapper: Mapper,
     catalog: Box<dyn Catalog>,
     table: Option<Table>,

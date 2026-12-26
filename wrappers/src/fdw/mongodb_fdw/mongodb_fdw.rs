@@ -329,7 +329,7 @@ struct ScanState {
     error_type = "MongodbFdwError"
 )]
 pub(crate) struct MongodbFdw {
-    rt: Runtime,
+    rt: supabase_wrappers::runtime::Runtime,
     client: Option<Client>,
     tgt_cols: Vec<Column>,
     rowid_col: String,
