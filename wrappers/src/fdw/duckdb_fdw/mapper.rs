@@ -5,7 +5,9 @@ use duckdb::{
     types::{EnumType, ListType, ValueRef},
 };
 use pgrx::{
-    datum::{JsonB, Time, datetime_support::DateTimeConversionError},
+    datum::{
+        JsonB, Time, Timestamp, TimestampWithTimeZone, datetime_support::DateTimeConversionError,
+    },
     pg_sys,
     prelude::to_timestamp,
     varlena,
@@ -18,6 +20,15 @@ use uuid::Uuid;
 use supabase_wrappers::prelude::*;
 
 use super::{DuckdbFdwError, DuckdbFdwResult};
+
+// PostgreSQL's epoch (2000-01-01) in Unix microseconds.
+const PG_EPOCH_US: i64 = 946_684_800_000_000;
+
+fn pg_timestamp_micros(unix_micros: i64) -> Result<i64, DateTimeConversionError> {
+    unix_micros
+        .checked_sub(PG_EPOCH_US)
+        .ok_or(DateTimeConversionError::OutOfRange)
+}
 
 /// A DuckDB field value read on a worker thread, before it is converted to a
 /// wrappers cell on the backend's main thread. Building some cells (numeric,
@@ -147,8 +158,14 @@ pub(super) fn to_cell(raw: Option<RawCell>) -> DuckdbFdwResult<Option<Cell>> {
         RawCell::Time(v) => {
             Cell::Time(Time::try_from(v).map_err(|_| DateTimeConversionError::FieldOverflow)?)
         }
-        RawCell::Timestamp(v) => Cell::Timestamp(to_timestamp((v / 1_000_000) as _).to_utc()),
-        RawCell::Timestamptz(v) => Cell::Timestamptz(to_timestamp((v / 1_000_000) as _)),
+        RawCell::Timestamp(v) => Cell::Timestamp(
+            Timestamp::try_from(pg_timestamp_micros(v)?)
+                .map_err(|_| DateTimeConversionError::OutOfRange)?,
+        ),
+        RawCell::Timestamptz(v) => Cell::Timestamptz(
+            TimestampWithTimeZone::try_from(pg_timestamp_micros(v)?)
+                .map_err(|_| DateTimeConversionError::OutOfRange)?,
+        ),
         RawCell::Json(v) => Cell::Json(JsonB(v)),
         RawCell::Bytea(v) => Cell::Bytea(varlena::rust_byte_slice_to_bytea(&v).into_pg()),
         RawCell::Uuid(v) => Cell::Uuid(pgrx::Uuid::from_bytes(*v.as_bytes())),
