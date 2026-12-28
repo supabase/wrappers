@@ -1,4 +1,4 @@
-use arrow_array_compat::{Array, RecordBatch, array::ArrayRef};
+use arrow_array_compat::{Array, RecordBatch};
 use arrow_json_compat::ArrayWriter;
 use duckdb::{
     self,
@@ -12,7 +12,6 @@ use pgrx::{
 };
 use regex::Regex;
 use serde_json::value::Value as JsonValue;
-use std::sync::Arc;
 use uuid::Uuid;
 
 use supabase_wrappers::prelude::*;
@@ -46,8 +45,10 @@ pub(super) enum RawCell {
     Uuid(Uuid),
 }
 
-fn array_ref_to_json(arr: &ArrayRef) -> DuckdbFdwResult<Option<RawCell>> {
-    let batch = RecordBatch::try_from_iter(vec![("dummy", arr.clone())])?;
+fn array_to_json(arr: &dyn Array, row_idx: usize) -> DuckdbFdwResult<Option<RawCell>> {
+    // DuckDB's nested ValueRef carries the backing Arrow batch and row offset.
+    // Serialize just that row rather than the entire column's first row.
+    let batch = RecordBatch::try_from_iter(vec![("dummy", arr.slice(row_idx, 1))])?;
     let mut buf = Vec::with_capacity(1024);
     let mut writer = ArrayWriter::new(&mut buf);
     writer.write(&batch)?;
@@ -55,11 +56,6 @@ fn array_ref_to_json(arr: &ArrayRef) -> DuckdbFdwResult<Option<RawCell>> {
     let json = serde_json::from_slice::<JsonValue>(&buf)?;
     let val = json.pointer("/0/dummy").cloned().unwrap_or_default();
     Ok(Some(RawCell::Json(val)))
-}
-
-fn array_to_json(arr: impl Array + Clone + 'static) -> DuckdbFdwResult<Option<RawCell>> {
-    let arr: ArrayRef = Arc::new(arr.clone());
-    array_ref_to_json(&arr)
 }
 
 /// Reads a DuckDB field. Doesn't call into Postgres, so it can run on a
@@ -96,19 +92,19 @@ pub(super) fn read_cell(
             let v = src_row.get_ref::<_>(col_idx)?;
             return match v {
                 ValueRef::Null => Ok(None),
-                ValueRef::List(arr, _) => match arr {
-                    ListType::Regular(arr) => array_to_json(arr.clone()),
-                    ListType::Large(arr) => array_to_json(arr.clone()),
+                ValueRef::List(arr, row_idx) => match arr {
+                    ListType::Regular(arr) => array_to_json(arr, row_idx),
+                    ListType::Large(arr) => array_to_json(arr, row_idx),
                 },
-                ValueRef::Enum(arr, _) => match arr {
-                    EnumType::UInt8(arr) => array_to_json(arr.clone()),
-                    EnumType::UInt16(arr) => array_to_json(arr.clone()),
-                    EnumType::UInt32(arr) => array_to_json(arr.clone()),
+                ValueRef::Enum(arr, row_idx) => match arr {
+                    EnumType::UInt8(arr) => array_to_json(arr, row_idx),
+                    EnumType::UInt16(arr) => array_to_json(arr, row_idx),
+                    EnumType::UInt32(arr) => array_to_json(arr, row_idx),
                 },
-                ValueRef::Struct(arr, _) => array_to_json(arr.clone()),
-                ValueRef::Array(arr, _) => array_to_json(arr.clone()),
-                ValueRef::Map(arr, _) => array_to_json(arr.clone()),
-                ValueRef::Union(arr, _) => array_ref_to_json(arr),
+                ValueRef::Struct(arr, row_idx) => array_to_json(arr, row_idx),
+                ValueRef::Array(arr, row_idx) => array_to_json(arr, row_idx),
+                ValueRef::Map(arr, row_idx) => array_to_json(arr, row_idx),
+                ValueRef::Union(arr, row_idx) => array_to_json(arr.as_ref(), row_idx),
                 _ => Err(DuckdbFdwError::UnsupportedColumnType(col_name.to_string())),
             };
         }
