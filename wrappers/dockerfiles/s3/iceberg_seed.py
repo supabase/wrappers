@@ -5,7 +5,7 @@
 # Table: docs_example.bids
 # ============================================================================
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 from pyiceberg.catalog import load_catalog
 from pyiceberg.schema import Schema
@@ -34,7 +34,6 @@ from pyiceberg.types import (
     UUIDType,
 )
 import pyarrow as pa
-from datetime import datetime, timezone
 import uuid
 
 catalog = load_catalog(
@@ -237,7 +236,7 @@ def create_bids_table(catalog, namespace):
     df = pa.Table.from_pylist(
         [
             {
-                "datetime": datetime.now() - timedelta(days=1),
+                "datetime": datetime(2025, 5, 15, 9, 30, 0, 123456),
                 "symbol": "APL",
                 "bid": 12.34, "ask": 54.32, "amt": 998,
                 "tstz": datetime(2025, 5, 16, 12, 34, 56, tzinfo=ZoneInfo("Asia/Singapore")),
@@ -249,12 +248,12 @@ def create_bids_table(catalog, namespace):
                 },
                 "map": { "nn": "qq", "nn2": "pp" },
                 "bcol": True,
-                "pat_col_year": datetime.now() - timedelta(days=1),
+                "pat_col_year": datetime(2025, 5, 15, 9, 30, 0, 123456),
                 "pat_col_month": date(2025, 5, 16),
                 "tcol": time.fromisoformat('04:23:01'),
             },
             {
-                "datetime": datetime.now(timezone.utc),
+                "datetime": datetime(2025, 5, 16, 10, 45, 30, 654321),
                 "symbol": "MCS",
                 "bid": 33.44, "ask": 11.22, "dt": date(2025, 5, 16),
                 "uid": uuid.UUID(bytes=bytes([0x42] * 16)).bytes,
@@ -310,7 +309,7 @@ def create_asks_table(catalog, namespace):
     df = pa.Table.from_pylist(
         [
             {
-                "datetime": datetime.now() - timedelta(days=1),
+                "datetime": datetime(2025, 5, 15, 9, 30, 0, 123456),
                 "symbol": "APL",
                 "ask": 12.34,
             },
