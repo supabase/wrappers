@@ -86,3 +86,16 @@ create foreign data wrapper wasm_wrapper
 ```
 
 For debugging, you can make use of [`notice!` macros](https://docs.rs/pgrx/latest/pgrx/macro.notice.html) to print out statements while using your wrapper in `psql`.
+
+## Criteria For Adding New FDW's
+
+`wrappers`, like postgres core extensions, are designed to provide a base number of supported extensions in-tree with the ability to define additional extensions out-of-tree
+using the `wrappers` framework. Because `wrappers` provides the ability to create new FDW's without them being in-tree we have a high bar for merging PR's that implement new FDW's.
+At a base level the criteria for merging new FDW's includes:
+1. It should be testable in an isolated CI environment, ideally locally without containers
+2. The interface of the service that the new FDW is connecting to should be stable. If the protocol for the new foreign data source is subject to breaking changes often then we probably do not want to include it in-tree
+3. Many users and supabase customers should be asking for this FDW connectivity
+4. The functionality should not be duplicated with other extensions that supabase maintains. For example is the FDW merely connecting to a handful HTTP endpoints? Perhaps it would be better implemented as a `pg_net` function, perhaps packaged via `pg_tle`
+5. The FDW should be a WASM FDW. No native FDW's will be accepted under any conditions until we hit the v1.0 release of `wrappers`
+
+If you think that a new FDW does not match all of these criteria please do not raise a PR for it.

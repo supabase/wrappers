@@ -406,7 +406,5 @@ fn begin_scan(&mut self, ..., options: &HashMap<String, String>) {
 
 ## Important Notes
 
-- Native FDW contributions are not currently accepted until API stabilizes (v1.0)
-- Wasm FDWs are preferred for community contributions
 - Materialized views with foreign tables may cause backup restoration issues
 - Use `rowid_column` table option to enable INSERT/UPDATE/DELETE operations
