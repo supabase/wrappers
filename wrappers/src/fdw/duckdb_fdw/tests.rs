@@ -197,6 +197,89 @@ mod tests {
     }
 
     #[pg_test]
+    fn duckdb_limit_pushdown() {
+        Spi::connect_mut(|c| {
+            c.update(
+                r#"CREATE FOREIGN DATA WRAPPER duckdb_wrapper
+                     HANDLER duckdb_fdw_handler VALIDATOR duckdb_fdw_validator"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update(
+                r#"CREATE SERVER duckdb_server_limit
+                     FOREIGN DATA WRAPPER duckdb_wrapper
+                     OPTIONS (
+                       type 's3',
+                       key_id 'admin',
+                       secret 'password',
+                       region 'us-east-1'
+                     )"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update(
+                r#"CREATE FOREIGN TABLE limit_test (id bigint, name text)
+                   SERVER duckdb_server_limit
+                   OPTIONS (
+                     table '(select i::bigint as id, ''name'' || i as name from range(100) r(i))'
+                   )"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update("CREATE TABLE limit_local (id bigint)", None, &[])
+                .unwrap();
+            c.update("INSERT INTO limit_local VALUES (90)", None, &[])
+                .unwrap();
+
+            let ids = |sql: &str| -> Vec<i64> {
+                c.select(sql, None, &[])
+                    .unwrap()
+                    .filter_map(|r| r.get::<i64>(1).unwrap())
+                    .collect()
+            };
+
+            // the limit is still pushed down when the scan returns the final rows
+            assert_eq!(
+                ids("SELECT id FROM limit_test WHERE id >= 10 ORDER BY id DESC LIMIT 3"),
+                vec![99, 98, 97]
+            );
+
+            // a filter evaluated locally must see every row
+            assert_eq!(
+                ids("SELECT id FROM limit_test WHERE lower(name) = 'name50' LIMIT 1"),
+                vec![50]
+            );
+
+            // a join consumes the scan's rows
+            assert_eq!(
+                ids("SELECT id FROM limit_test JOIN limit_local USING (id) LIMIT 1"),
+                vec![90]
+            );
+
+            // a window function needs the whole input
+            assert_eq!(
+                ids("SELECT count(*) OVER () FROM limit_test LIMIT 1"),
+                vec![100]
+            );
+
+            // DISTINCT removes rows after the scan
+            assert_eq!(
+                ids("SELECT DISTINCT id / 50 FROM limit_test ORDER BY 1 LIMIT 2"),
+                vec![0, 1]
+            );
+
+            // an ORDER BY expression is sorted locally
+            assert_eq!(
+                ids("SELECT id FROM limit_test ORDER BY -id LIMIT 1"),
+                vec![99]
+            );
+        });
+    }
+
+    #[pg_test]
     fn duckdb_sanitize_input() {
         use crate::fdw::duckdb_fdw::duckdb_fdw::DuckDBCellFormatter;
         use supabase_wrappers::prelude::{Cell, CellFormatter};
