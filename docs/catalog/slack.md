@@ -69,7 +69,7 @@ By default, Postgres stores FDW credentials inside `pg_catalog.pg_foreign_server
 ```sql
 -- Save your Slack API token in Vault and retrieve the created `key_id`
 select vault.create_secret(
-  'xoxb-your-slack-token' -- Slack Bot User OAuth Token
+  'xoxb-your-slack-token', -- Slack Bot User OAuth Token
   'slack',
   'Slack API token for Wrappers'
 );
