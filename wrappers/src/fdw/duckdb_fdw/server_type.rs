@@ -172,17 +172,23 @@ impl ServerType {
         ret
     }
 
-    pub(super) fn get_settings_sql(&self, svr_opts: &ServerOptions) -> String {
+    pub(super) fn get_settings_sql(&self, svr_opts: &ServerOptions) -> DuckdbFdwResult<String> {
+        self.get_settings_sql_with_vault(svr_opts, get_vault_secret)
+    }
+
+    fn get_settings_sql_with_vault(
+        &self,
+        svr_opts: &ServerOptions,
+        vault_lookup: impl FnOnce(&str) -> Option<String>,
+    ) -> DuckdbFdwResult<String> {
         let settings: Vec<(&str, String)> = match self {
             Self::MotherDuck => {
-                let token = if svr_opts.contains_key("vault_motherduck_token") {
-                    get_vault_secret(svr_opts.get("vault_motherduck_token").unwrap()).ok_or_else(
-                        || OptionsError::OptionNameNotFound("vault_motherduck_token".to_string()),
-                    )
+                let token = if let Some(vault_token_id) = svr_opts.get("vault_motherduck_token") {
+                    vault_lookup(vault_token_id)
+                        .ok_or_else(|| DuckdbFdwError::SecretNotFound(vault_token_id.clone()))?
                 } else {
-                    require_option("motherduck_token", svr_opts).map(|s| s.to_string())
-                }
-                .expect("motherduck_token is required");
+                    require_option("motherduck_token", svr_opts)?.to_string()
+                };
 
                 let sanitized_token = format!("'{}'", DuckDBCellFormatter.sanitize(&token));
                 vec![
@@ -207,7 +213,7 @@ impl ServerType {
             ret.push_str(&format!("set {key}={value};"));
         }
 
-        ret
+        Ok(ret)
     }
 
     pub(super) fn get_attach_sql(&self, svr_opts: &ServerOptions) -> DuckdbFdwResult<String> {
@@ -244,5 +250,127 @@ impl ServerType {
             _ => String::default(),
         };
         Ok(ret)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fdw::duckdb_fdw::duckdb_fdw::DuckdbFdw;
+
+    #[test]
+    fn test_motherduck_direct_token_escapes_single_quotes() {
+        let mut opts = HashMap::new();
+        opts.insert("motherduck_token".to_string(), "tok'en".to_string());
+
+        let sql = ServerType::MotherDuck
+            .get_settings_sql_with_vault(&opts, |_| panic!("vault_lookup should not be called"))
+            .expect("direct token should succeed");
+
+        assert!(
+            sql.contains("set motherduck_token='tok''en';"),
+            "unexpected sql: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_motherduck_missing_token_returns_options_error() {
+        let opts = HashMap::new();
+
+        let err = ServerType::MotherDuck
+            .get_settings_sql_with_vault(&opts, |_| panic!("vault_lookup should not be called"))
+            .unwrap_err();
+
+        match err {
+            DuckdbFdwError::Options(OptionsError::OptionNameNotFound(opt)) => {
+                assert_eq!(opt, "motherduck_token");
+            }
+            other => panic!("expected OptionNameNotFound(motherduck_token), got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_motherduck_vault_token_missing_returns_secret_not_found() {
+        let mut opts = HashMap::new();
+        opts.insert(
+            "vault_motherduck_token".to_string(),
+            "missing-secret-id".to_string(),
+        );
+
+        let err = ServerType::MotherDuck
+            .get_settings_sql_with_vault(&opts, |id| {
+                assert_eq!(id, "missing-secret-id");
+                None
+            })
+            .unwrap_err();
+
+        match err {
+            DuckdbFdwError::SecretNotFound(id) => {
+                assert_eq!(id, "missing-secret-id");
+            }
+            other => panic!("expected SecretNotFound, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_motherduck_vault_token_resolved() {
+        let mut opts = HashMap::new();
+        opts.insert(
+            "vault_motherduck_token".to_string(),
+            "valid-secret-id".to_string(),
+        );
+
+        let sql = ServerType::MotherDuck
+            .get_settings_sql_with_vault(&opts, |id| {
+                assert_eq!(id, "valid-secret-id");
+                Some("vault_secret".to_string())
+            })
+            .expect("vault token should succeed");
+
+        assert!(
+            sql.contains("set motherduck_token='vault_secret';"),
+            "unexpected sql: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_motherduck_validator_server_options() {
+        let missing_db = vec![
+            Some("type=md".to_string()),
+            Some("motherduck_token=tok".to_string()),
+        ];
+        assert!(
+            DuckdbFdw::validator(missing_db, Some(FOREIGN_SERVER_RELATION_ID)).is_err(),
+            "should reject missing database"
+        );
+
+        let missing_token = vec![
+            Some("type=md".to_string()),
+            Some("database=my_db".to_string()),
+        ];
+        assert!(
+            DuckdbFdw::validator(missing_token, Some(FOREIGN_SERVER_RELATION_ID)).is_err(),
+            "should reject missing token options"
+        );
+
+        let direct_token = vec![
+            Some("type=md".to_string()),
+            Some("database=my_db".to_string()),
+            Some("motherduck_token=tok".to_string()),
+        ];
+        assert!(
+            DuckdbFdw::validator(direct_token, Some(FOREIGN_SERVER_RELATION_ID)).is_ok(),
+            "should accept database + motherduck_token"
+        );
+
+        let vault_token = vec![
+            Some("type=md".to_string()),
+            Some("database=my_db".to_string()),
+            Some("vault_motherduck_token=secret_id".to_string()),
+        ];
+        assert!(
+            DuckdbFdw::validator(vault_token, Some(FOREIGN_SERVER_RELATION_ID)).is_ok(),
+            "should accept database + vault_motherduck_token"
+        );
     }
 }
