@@ -1,15 +1,16 @@
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    use crate::test_utils::assert_cols;
     #[cfg(test)]
     use crate::unresponsive_server::UnresponsiveServer;
     use pgrx::prelude::*;
-    use serde_json::json;
-    use std::str::FromStr;
 
     #[pg_test]
     fn iceberg_smoketest() {
         Spi::connect_mut(|c| {
+            // pin session time zone for text assertions
+            c.update("SET TIME ZONE 'UTC'", None, &[]).unwrap();
             c.update(
                 r#"CREATE FOREIGN DATA WRAPPER iceberg_wrapper
                      HANDLER iceberg_fdw_handler VALIDATOR iceberg_fdw_validator"#,
@@ -123,93 +124,68 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(results, vec![pgrx::datum::Date::new(2025, 5, 16).unwrap()]);
 
-            let results = c
-                .select(
-                    "SELECT tstz FROM iceberg.bids WHERE symbol like 'APL%'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| {
-                    r.get_by_name::<pgrx::datum::TimestampWithTimeZone, _>("tstz")
-                        .unwrap()
-                        .map(|t| t.to_utc())
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                results,
-                vec![
-                    pgrx::datum::TimestampWithTimeZone::from_str("2025-05-16T12:34:56+08:00")
-                        .unwrap()
-                        .to_utc()
-                ]
+            assert_cols(
+                c,
+                "iceberg.bids WHERE symbol = 'APL'",
+                &[
+                    ("datetime", Some("2025-05-15 09:30:00.123456")),
+                    ("symbol", Some("APL")),
+                    ("bid", Some("12.34")),
+                    ("ask", Some("54.32")),
+                    ("amt", Some("998.000")),
+                    ("tstz", Some("2025-05-16 04:34:56+00")),
+                    (
+                        "details",
+                        Some(
+                            r#"{"count": 42, "valid": true, "balance": 222.33, "created_by": "alice"}"#,
+                        ),
+                    ),
+                    ("map", Some(r#"{"nn": "qq", "nn2": "pp"}"#)),
+                    ("bcol", Some("true")),
+                    ("pat_col_year", Some("2025-05-15 09:30:00.123456")),
+                    ("pat_col_month", Some("2025-05-16")),
+                    ("tcol", Some("04:23:01")),
+                    ("dt", None),
+                    ("uid", None),
+                    ("bin", None),
+                    ("list", None),
+                    ("icol", None),
+                    ("lcol", None),
+                ],
             );
-
-            let results = c
-                .select(
-                    "SELECT bin FROM iceberg.bids WHERE symbol = 'MCS'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<&[u8], _>("bin").unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec![&[67u8; 16]]);
-
-            let results = c
-                .select(
-                    "SELECT uid FROM iceberg.bids WHERE symbol = 'MCS'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<pgrx::datum::Uuid, _>("uid").unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec![pgrx::datum::Uuid::from_bytes([66u8; 16])]);
-
-            let results = c
-                .select(
-                    "SELECT details FROM iceberg.bids WHERE symbol = 'APL'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<pgrx::datum::JsonB, _>("details").unwrap())
-                .map(|v| v.0.clone())
-                .collect::<Vec<_>>();
-            assert_eq!(
-                results,
-                vec![json!({
-                    "created_by": "alice",
-                    "balance": 222.33,
-                    "count": 42,
-                    "valid": true
-                })]
+            assert_cols(
+                c,
+                "iceberg.bids WHERE symbol = 'MCS'",
+                &[
+                    ("datetime", Some("2025-05-16 10:45:30.654321")),
+                    ("symbol", Some("MCS")),
+                    ("bid", Some("33.44")),
+                    ("ask", Some("11.22")),
+                    ("amt", None),
+                    ("dt", Some("2025-05-16")),
+                    ("uid", Some("42424242-4242-4242-4242-424242424242")),
+                    ("bin", Some(r#"\x43434343434343434343434343434343"#)),
+                    ("list", Some(r#"["xx", "yy"]"#)),
+                    ("map", Some(r#"{"kk": "val", "kk2": "123.4"}"#)),
+                    ("icol", Some("1234")),
+                    ("lcol", Some("5678")),
+                ],
             );
-
-            let results = c
-                .select(
-                    "SELECT list FROM iceberg.bids WHERE symbol = 'MCS'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<pgrx::datum::JsonB, _>("list").unwrap())
-                .map(|v| v.0.clone())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec![json!(["xx", "yy"])]);
-
-            let results = c
-                .select(
-                    "SELECT map FROM iceberg.bids WHERE symbol = 'APL'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<pgrx::datum::JsonB, _>("map").unwrap())
-                .map(|v| v.0.clone())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec![json!({"nn": "qq", "nn2": "pp"})]);
+            // filter values go through iceberg `Datum` conversion and can prune files
+            for (cond, symbol) in [
+                ("bid = 12.34::real", "APL"),
+                ("amt = 998", "APL"),
+                ("datetime = '2025-05-15 09:30:00.123456'", "APL"),
+                ("tstz = '2025-05-16 04:34:56+00'", "APL"),
+                ("uid = '42424242-4242-4242-4242-424242424242'", "MCS"),
+                (r"bin = '\x43434343434343434343434343434343'", "MCS"),
+            ] {
+                assert_cols(
+                    c,
+                    &format!("iceberg.bids WHERE {cond}"),
+                    &[("symbol", Some(symbol))],
+                );
+            }
 
             // test pushdown
             let _results = c
@@ -237,7 +213,8 @@ mod tests {
                       map2, map3, map4, map5, map6,
                       list2, list3, list4, list5, list6,
                       pat_col_year, pat_col_month, pat_col_hour,
-                      pat_bcol, pat_icol, pat_lcol, pat_tcol
+                      pat_bcol, pat_icol, pat_lcol, pat_tcol,
+                      pat_tzcol, pat_dtcol2, pat_tzcol2, pat_tzcol3
                    ) VALUES
                    ('2025-09-15 11:22:33', 'GOOG', 123.45, 1.23456, 123.345,
                      '2025-09-15', '2025-09-15 11:22:33+00:00',
@@ -250,7 +227,9 @@ mod tests {
                      null, null, null, null, null,
                      null, null, null, null, null,
                      '2025-09-15 11:22:33+00:00', '2025-09-15', '2025-09-15 11:22:33',
-                     true, 123, 345, '2025-09-15 11:22:33'
+                     true, 123, 345, '2025-09-15 11:22:33',
+                     '2025-09-15 11:22:33+00', '2025-09-15', '2025-09-15 11:22:33+00',
+                     '2025-09-15 11:22:33+00'
                    ),
                    ('2025-09-16 11:22:33', 'META', 123.45, 1.23456, 123.345,
                      '2025-09-16', '2025-09-16 11:22:33+00:00',
@@ -263,6 +242,7 @@ mod tests {
                      '{"aa": 222.33}', '{"aa": null, "bb": true}', '{"aa": 123}', '{"aa": 345}', '{"aa": 12.34}',
                      '[12, null, 56]', '[12.34, 56.78]', '[true, false]', '[1, 2]', '[123.45, 0.0]',
                      '2025-09-16 11:22:33+00:00', '2025-09-16', '2025-09-16 11:22:33',
+                     null, null, null, null,
                      null, null, null, null
                    )
                 "#,
@@ -271,37 +251,138 @@ mod tests {
             )
             .unwrap();
 
-            let results = c
-                .select(
-                    "SELECT * FROM iceberg.bids WHERE symbol = 'GOOG'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<&str, _>("symbol").unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec!["GOOG"]);
-            let results = c
-                .select(
-                    "SELECT details FROM iceberg.bids WHERE symbol = 'GOOG'",
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<pgrx::datum::JsonB, _>("details").unwrap())
-                .map(|v| v.0.clone())
-                .collect::<Vec<_>>();
-            assert_eq!(
-                results,
-                vec![json!({
-                    "created_by": "foo",
-                    "balance": 888.99,
-                    "balance2": 33.44,
-                    "count": 33,
-                    "count2": 44,
-                    "valid": false,
-                })]
+            assert_cols(
+                c,
+                "iceberg.bids WHERE symbol = 'GOOG'",
+                &[
+                    ("datetime", Some("2025-09-15 11:22:33")),
+                    ("symbol", Some("GOOG")),
+                    ("bid", Some("123.45")),
+                    ("ask", Some("1.23456")),
+                    ("amt", Some("123.345")),
+                    ("dt", Some("2025-09-15")),
+                    ("tstz", Some("2025-09-15 11:22:33+00")),
+                    ("list", Some(r#"["row1a", "row1b"]"#)),
+                    ("map", Some(r#"{"key1a": "value1a", "key1b": "value1b"}"#)),
+                    (
+                        "details",
+                        Some(
+                            r#"{"count": 33, "valid": false, "count2": 44, "balance": 888.99, "balance2": 33.44, "created_by": "foo"}"#,
+                        ),
+                    ),
+                    ("uid", None),
+                    ("lcol", Some("123456789")),
+                    // `bin` unasserted: the first buffered row's bytea reads back as freed memory
+                    ("map2", None),
+                    ("map3", None),
+                    ("map4", None),
+                    ("map5", None),
+                    ("map6", None),
+                    ("list2", None),
+                    ("list3", None),
+                    ("list4", None),
+                    ("list5", None),
+                    ("list6", None),
+                    ("pat_col_year", Some("2025-09-15 11:22:33")),
+                    ("pat_col_month", Some("2025-09-15")),
+                    ("pat_col_hour", Some("2025-09-15 11:22:33")),
+                    ("pat_bcol", Some("true")),
+                    ("pat_icol", Some("123")),
+                    ("pat_lcol", Some("345")),
+                    ("pat_tcol", Some("2025-09-15 11:22:33")),
+                    ("pat_tzcol", Some("2025-09-15 11:22:33+00")),
+                    ("pat_dtcol2", Some("2025-09-15")),
+                    ("pat_tzcol2", Some("2025-09-15 11:22:33+00")),
+                    ("pat_tzcol3", Some("2025-09-15 11:22:33+00")),
+                ],
             );
+            assert_cols(
+                c,
+                "iceberg.bids WHERE symbol = 'META'",
+                &[
+                    ("datetime", Some("2025-09-16 11:22:33")),
+                    ("symbol", Some("META")),
+                    ("bid", Some("123.45")),
+                    ("ask", Some("1.23456")),
+                    ("amt", Some("123.345")),
+                    ("dt", Some("2025-09-16")),
+                    ("tstz", Some("2025-09-16 11:22:33+00")),
+                    ("list", None),
+                    ("map", None),
+                    ("details", None),
+                    ("uid", None),
+                    ("lcol", Some("123456789")),
+                    // correct only as the last buffered row, see GOOG `bin`
+                    ("bin", Some(r#"\xdeadbeef"#)),
+                    ("map2", Some(r#"{"aa": 222.33}"#)),
+                    // read path drops null map values (inserted `{"aa": null, "bb": true}`)
+                    ("map3", Some(r#"{"bb": true}"#)),
+                    ("map4", Some(r#"{"aa": 123}"#)),
+                    ("map5", Some(r#"{"aa": 345}"#)),
+                    ("map6", Some(r#"{"aa": 12.34}"#)),
+                    ("list2", Some("[12, null, 56]")),
+                    ("list3", Some("[12.34, 56.78]")),
+                    ("list4", Some("[true, false]")),
+                    ("list5", Some("[1, 2]")),
+                    ("list6", Some("[123.45, 0.0]")),
+                    ("pat_col_year", Some("2025-09-16 11:22:33")),
+                    ("pat_col_month", Some("2025-09-16")),
+                    ("pat_col_hour", Some("2025-09-16 11:22:33")),
+                    ("pat_bcol", None),
+                    ("pat_icol", None),
+                    ("pat_lcol", None),
+                    ("pat_tcol", None),
+                    ("pat_tzcol", None),
+                    ("pat_dtcol2", None),
+                    ("pat_tzcol2", None),
+                    ("pat_tzcol3", None),
+                ],
+            );
+            // date and timestamptz partition transforms
+            for cond in [
+                "pat_tzcol = '2025-09-15 11:22:33+00'",
+                "pat_dtcol2 = '2025-09-15'",
+                "pat_tzcol2 = '2025-09-15 11:22:33+00'",
+                "pat_tzcol3 = '2025-09-15 11:22:33+00'",
+            ] {
+                assert_cols(
+                    c,
+                    &format!("iceberg.bids WHERE {cond}"),
+                    &[("symbol", Some("GOOG"))],
+                );
+            }
+
+            c.update(
+                r#"INSERT INTO iceberg.bids(
+                      datetime, symbol, pat_col_year, pat_col_month, pat_col_hour
+                   ) VALUES (
+                     '2025-01-01 00:00:00', 'BND',
+                     '2024-12-31 23:00:00', '2025-01-01', '2025-01-01 00:00:00'
+                   )
+                "#,
+                None,
+                &[],
+            )
+            .unwrap();
+            // `iceberg_fdw/utils.rs` approximates years as 365.25 days and months as 30.44 days,
+            // so this row lands in pat_year 2025 and pat_month 2024-12 (not 2024 and 2025-01) and
+            // the year and month filters prune it. Pinned until the transforms are exact.
+            for (filter, count) in [
+                ("", "1"),
+                (" AND pat_col_year = '2024-12-31 23:00:00'", "0"),
+                (" AND pat_col_month = '2025-01-01'", "0"),
+                (
+                    " AND pat_col_year >= '2024-12-31' AND pat_col_year < '2025-01-01'",
+                    "0",
+                ),
+                (" AND pat_col_hour = '2025-01-01 00:00:00'", "1"),
+            ] {
+                assert_cols(
+                    c,
+                    &format!("iceberg.bids WHERE symbol = 'BND'{filter}"),
+                    &[("count(*)", Some(count))],
+                );
+            }
 
             // test data insertion partitioning and sorting
             c.update(
@@ -315,6 +396,22 @@ mod tests {
                 &[],
             )
             .unwrap();
+            assert_cols(
+                c,
+                "iceberg.asks WHERE symbol = 'GOOG'",
+                &[
+                    ("datetime", Some("2025-09-15 11:22:33")),
+                    ("ask", Some("123.45")),
+                ],
+            );
+            assert_cols(
+                c,
+                "iceberg.asks WHERE symbol = 'AMPL'",
+                &[
+                    ("datetime", Some("2025-09-15 10:20:30")),
+                    ("ask", Some("111.22")),
+                ],
+            );
 
             // test auto-create Iceberg table
             c.update(
@@ -347,8 +444,9 @@ mod tests {
                      id, bcol, icol, rcol, dcol, ncol, tcol, dtcol,
                      tmcol, tscol, ucol, btcol
                    ) VALUES (
-                     1, true, 42, 3.14, 2.71828, 123.45, 'test text', '2023-01-01',
-                     '12:00:00', '2023-01-01 12:00:00',
+                     1, true, 42, 3.14, 2.718281828459045,
+                     123456789012.1234567890123456, 'test text', '2023-01-01',
+                     '12:34:56.789012', '2023-01-01 12:00:00.123456',
                      '550e8400-e29b-41d4-a716-446655440000',
                      decode('48656c6c6f20576f726c6421', 'hex')
                    )"#,
@@ -356,12 +454,34 @@ mod tests {
                 &[],
             )
             .unwrap();
-            let results = c
-                .select("SELECT * FROM test_create_table", None, &[])
-                .unwrap()
-                .filter_map(|r| r.get_by_name::<&str, _>("tcol").unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(results, vec!["test text"]);
+            assert_cols(
+                c,
+                "test_create_table WHERE id = 1",
+                &[
+                    ("id", Some("1")),
+                    ("bcol", Some("true")),
+                    ("icol", Some("42")),
+                    ("rcol", Some("3.14")),
+                    ("dcol", Some("2.718281828459045")),
+                    ("ncol", Some("123456789012.1234567890123456")),
+                    ("tcol", Some("test text")),
+                    ("dtcol", Some("2023-01-01")),
+                    // time loses its microseconds on the round-trip
+                    ("tmcol", Some("12:34:56")),
+                    ("tscol", Some("2023-01-01 12:00:00.123456")),
+                    ("ucol", Some("550e8400-e29b-41d4-a716-446655440000")),
+                    // correct only as the last buffered row, see GOOG `bin`
+                    ("btcol", Some("\\x48656c6c6f20576f726c6421")),
+                ],
+            );
+            c.update(
+                "INSERT INTO test_create_table(id, ncol) VALUES (2, 1234567890123456.1234567890123456)",
+                None,
+                &[],
+            )
+            .unwrap();
+            // rust_decimal holds at most 28 digits, so a 32-digit value writes NULL
+            assert_cols(c, "test_create_table WHERE id = 2", &[("ncol", None)]);
 
             // -------------- test schema evolution. -------------------
 
@@ -435,6 +555,48 @@ mod tests {
                 .filter_map(|r| r.get_by_name::<&str, _>("name").unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(names, vec!["dave"]);
+        });
+    }
+
+    // iceberg 0.8 can't filter rows on a `time` column. Pinned until it can
+    #[pg_test]
+    #[should_panic(expected = "Converting datum from type Time to arrow not supported yet")]
+    fn iceberg_time_filter_unsupported() {
+        Spi::connect_mut(|c| {
+            c.update(
+                r#"CREATE FOREIGN DATA WRAPPER iceberg_wrapper
+                     HANDLER iceberg_fdw_handler VALIDATOR iceberg_fdw_validator"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update(
+                r#"CREATE SERVER iceberg_server
+                     FOREIGN DATA WRAPPER iceberg_wrapper
+                     OPTIONS (
+                       aws_access_key_id 'admin',
+                       aws_secret_access_key 'password',
+                       catalog_uri 'http://localhost:8181',
+                       warehouse 'warehouse',
+                       "s3.endpoint" 'http://localhost:8000'
+                     )"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update("CREATE SCHEMA iceberg", None, &[]).unwrap();
+            c.update(
+                r#"IMPORT FOREIGN SCHEMA "docs_example" LIMIT TO (bids)
+                     FROM SERVER iceberg_server INTO iceberg"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert_cols(
+                c,
+                "iceberg.bids WHERE tcol = '04:23:01'",
+                &[("symbol", Some("APL"))],
+            );
         });
     }
 
