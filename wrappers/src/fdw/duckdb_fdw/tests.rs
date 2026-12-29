@@ -156,6 +156,159 @@ mod tests {
     }
 
     #[pg_test]
+    fn duckdb_timestamp_precision() {
+        use pgrx::datum::{Timestamp, TimestampWithTimeZone};
+
+        Spi::connect_mut(|c| {
+            c.update(
+                r#"CREATE FOREIGN DATA WRAPPER duckdb_timestamp_wrapper
+                     HANDLER duckdb_fdw_handler VALIDATOR duckdb_fdw_validator"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            c.update(
+                r#"CREATE SERVER duckdb_timestamp_server
+                     FOREIGN DATA WRAPPER duckdb_timestamp_wrapper
+                     OPTIONS (
+                       type 's3',
+                       key_id 'admin',
+                       secret 'password',
+                       region 'us-east-1',
+                       endpoint 'localhost:8000',
+                       url_style 'path',
+                       use_ssl 'false'
+                     )"#,
+                None,
+                &[],
+            )
+            .unwrap();
+            // Use a source subquery with typed values so no storage service is needed.
+            c.update(
+                r#"CREATE FOREIGN TABLE duckdb_timestamp_data (
+                       id integer, ts timestamp, tstz timestamptz
+                     )
+                     SERVER duckdb_timestamp_server
+                     OPTIONS (table $duckdb$(
+                       SELECT * FROM (VALUES
+                         (1, TIMESTAMP '1969-12-31 23:59:59.750000', TIMESTAMPTZ '1969-12-31 23:59:59.750000+00'),
+                         (2, TIMESTAMP '1970-01-01 00:00:00.000001', TIMESTAMPTZ '1970-01-01 00:00:00.000001+00'),
+                         (3, TIMESTAMP '2000-01-01 00:00:00.999999', TIMESTAMPTZ '2000-01-01 00:00:00.999999+00'),
+                         (4, TIMESTAMP '2026-01-05 12:34:56.123456', TIMESTAMPTZ '2026-01-05 12:34:56.123456+05:30'),
+                         (5, TIMESTAMP '1970-01-01 00:00:00', TIMESTAMPTZ '1970-01-01 00:00:00+00'),
+                         (6, TIMESTAMP '2000-01-01 00:00:00', TIMESTAMPTZ '2000-01-01 00:00:00+00'),
+                         (7, TIMESTAMP '2026-01-05 12:34:56', TIMESTAMPTZ '2026-01-05 12:34:56+05:30'),
+                         (8, TIMESTAMP '2026-01-05 12:34:56.654321', TIMESTAMPTZ '2026-01-05 12:34:56.654321+05:30'),
+                         (9, NULL::TIMESTAMP, NULL::TIMESTAMPTZ)
+                       ) AS t(id, ts, tstz)
+                     )$duckdb$)"#,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            let expected = [
+                (
+                    Some("1969-12-31 23:59:59.750000"),
+                    Some("1969-12-31 23:59:59.750000+00"),
+                ),
+                (
+                    Some("1970-01-01 00:00:00.000001"),
+                    Some("1970-01-01 00:00:00.000001+00"),
+                ),
+                (
+                    Some("2000-01-01 00:00:00.999999"),
+                    Some("2000-01-01 00:00:00.999999+00"),
+                ),
+                (
+                    Some("2026-01-05 12:34:56.123456"),
+                    Some("2026-01-05 07:04:56.123456+00"),
+                ),
+                (Some("1970-01-01 00:00:00"), Some("1970-01-01 00:00:00+00")),
+                (Some("2000-01-01 00:00:00"), Some("2000-01-01 00:00:00+00")),
+                (Some("2026-01-05 12:34:56"), Some("2026-01-05 07:04:56+00")),
+                (
+                    Some("2026-01-05 12:34:56.654321"),
+                    Some("2026-01-05 07:04:56.654321+00"),
+                ),
+                (None, None),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (ts, tstz))| {
+                (
+                    (i + 1) as i32,
+                    ts.map(|s| Timestamp::from_str(s).unwrap()),
+                    tstz.map(|s| TimestampWithTimeZone::from_str(s).unwrap()),
+                )
+            })
+            .collect::<Vec<_>>();
+
+            let actual = [
+                "SET LOCAL TIME ZONE 'UTC'",
+                "SET LOCAL TIME ZONE 'America/Los_Angeles'",
+            ]
+            .map(|sql| {
+                c.update(sql, None, &[]).unwrap();
+                let mut rows = c
+                    .select("SELECT id, ts, tstz FROM duckdb_timestamp_data", None, &[])
+                    .unwrap()
+                    .map(|r| {
+                        (
+                            r.get_by_name::<i32, _>("id").unwrap().unwrap(),
+                            r.get_by_name::<Timestamp, _>("ts").unwrap(),
+                            r.get_by_name::<TimestampWithTimeZone, _>("tstz").unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                rows.sort_by_key(|(id, _, _)| *id);
+                rows
+            });
+            assert_eq!(actual, [expected.clone(), expected]);
+        });
+    }
+
+    #[pg_test]
+    fn duckdb_timestamp_precision_driver_units() {
+        use crate::fdw::duckdb_fdw::mapper::{RawCell, read_cell, to_cell};
+        use pgrx::{
+            datum::{Timestamp, TimestampWithTimeZone},
+            pg_sys,
+        };
+        use supabase_wrappers::prelude::Cell;
+
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT TIMESTAMP '1970-01-01 00:00:00.000001' AS ts,
+                        TIMESTAMPTZ '1969-12-31 23:59:59.750000+00' AS tstz",
+            )
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+
+        let ts = read_cell(row, 0, pg_sys::TIMESTAMPOID, "ts").unwrap();
+        let tstz = read_cell(row, 1, pg_sys::TIMESTAMPTZOID, "tstz").unwrap();
+
+        assert!(matches!(&ts, Some(RawCell::Timestamp(1))));
+        assert!(matches!(&tstz, Some(RawCell::Timestamptz(-250_000))));
+
+        let Some(Cell::Timestamp(ts)) = to_cell(ts).unwrap() else {
+            panic!("expected a timestamp");
+        };
+        let Some(Cell::Timestamptz(tstz)) = to_cell(tstz).unwrap() else {
+            panic!("expected a timestamptz");
+        };
+        assert_eq!(
+            (ts, tstz),
+            (
+                Timestamp::from_str("1970-01-01 00:00:00.000001").unwrap(),
+                TimestampWithTimeZone::from_str("1969-12-31 23:59:59.750000+00").unwrap(),
+            ),
+        );
+    }
+
+    #[pg_test]
     #[should_panic]
     fn duckdb_local_file_read() {
         Spi::connect_mut(|c| {
