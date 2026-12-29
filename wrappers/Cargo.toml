@@ -375,5 +375,6 @@ libc = { version = "0.2.191" }
 
 [dev-dependencies]
 pgrx-tests = "=0.19.2"
+postgres = "0.19.14"
 tokio = { version = "1.54.1", features = ["rt", "net", "time"] }
 tokio-postgres = "0.7.18"

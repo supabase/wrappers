@@ -10789,6 +10789,7 @@ dependencies = [
  "parquet",
  "pgrx",
  "pgrx-tests",
+ "postgres",
  "redis",
  "regex",
  "reqwest",
