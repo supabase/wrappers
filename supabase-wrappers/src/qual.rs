@@ -146,19 +146,27 @@ pub unsafe fn form_array_from_datum(
     }
 }
 
-pub(crate) unsafe fn get_operator(opno: pg_sys::Oid) -> pg_sys::Form_pg_operator {
+struct OperatorInfo {
+    name: String,
+    commutator: pg_sys::Oid,
+}
+
+unsafe fn get_operator(opno: pg_sys::Oid) -> OperatorInfo {
     unsafe {
         let htup = pg_sys::SearchSysCache1(
             pg_sys::SysCacheIdentifier::OPEROID.try_into().unwrap(),
             opno.into(),
         );
         if htup.is_null() {
-            pg_sys::ReleaseSysCache(htup);
             pgrx::error!("cache lookup operator {:?} failed", opno);
         }
         let op = pg_sys::GETSTRUCT(htup) as pg_sys::Form_pg_operator;
+        let operator = OperatorInfo {
+            name: pgrx::name_data_to_str(&(*op).oprname).to_string(),
+            commutator: (*op).oprcom,
+        };
         pg_sys::ReleaseSysCache(htup);
-        op
+        operator
     }
 }
 
@@ -189,12 +197,7 @@ pub(crate) unsafe fn extract_from_op_expr(
                 }
 
                 // get operator
-                let opno = (*expr).opno;
-                let opr = get_operator(opno);
-                if opr.is_null() {
-                    report_warning("operator is empty");
-                    return None;
-                }
+                let mut operator = get_operator((*expr).opno);
 
                 let mut left = unnest_clause(*args.get(0).unwrap() as _);
                 let mut right = unnest_clause(*args.get(1).unwrap() as _);
@@ -202,8 +205,9 @@ pub(crate) unsafe fn extract_from_op_expr(
                 // swap operands if needed
                 if is_a(right, pg_sys::NodeTag::T_Var)
                     && !is_a(left, pg_sys::NodeTag::T_Var)
-                    && (*opr).oprcom != Oid::INVALID
+                    && operator.commutator != Oid::INVALID
                 {
+                    operator = get_operator(operator.commutator);
                     std::mem::swap(&mut left, &mut right);
                 }
 
@@ -252,7 +256,7 @@ pub(crate) unsafe fn extract_from_op_expr(
                         if let Some(value) = value {
                             let qual = Qual {
                                 field: CStr::from_ptr(field).to_str().unwrap().to_string(),
-                                operator: pgrx::name_data_to_str(&(*opr).oprname).to_string(),
+                                operator: operator.name,
                                 value: Value::Cell(value),
                                 use_or: false,
                                 param,
@@ -318,11 +322,7 @@ pub(crate) unsafe fn extract_from_scalar_array_op_expr(
                 }
 
                 // get operator
-                let opno = (*expr).opno;
-                let opr = get_operator(opno);
-                if opr.is_null() {
-                    return None;
-                }
+                let operator = get_operator((*expr).opno);
 
                 let left = unnest_clause(*args.get(0).unwrap() as _);
                 let right = unnest_clause(*args.get(1).unwrap() as _);
@@ -344,7 +344,7 @@ pub(crate) unsafe fn extract_from_scalar_array_op_expr(
                         if let Some(value) = value {
                             let qual = Qual {
                                 field: CStr::from_ptr(field).to_str().unwrap().to_string(),
-                                operator: pgrx::name_data_to_str(&(*opr).oprname).to_string(),
+                                operator: operator.name,
                                 value: Value::Array(value),
                                 use_or: (*expr).useOr,
                                 param: None,
