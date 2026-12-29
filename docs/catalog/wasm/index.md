@@ -67,10 +67,10 @@ Foreign data wrappers built with Wasm which can be used on Supabase platform.
 
     Foreign data wrapper for [Famulor](https://www.famulor.io).
 
-    Supported by [Famulor](https://github.com/Famulor-SI)
+    Supported by [Famulor](https://www.famulor.io)
 
-    :octicons-tag-24: [v0.1.0](https://github.com/supabase/wrappers/releases/tag/wasm_famulor_fdw_v0.1.0) &nbsp;
-    :octicons-code-24: [source](https://github.com/supabase/wrappers/tree/main/wasm-wrappers/fdw/famulor_fdw) &nbsp;
+    :octicons-tag-24: [v0.1.0](https://github.com/Famulor-SI/famulor-wasm-fdw/releases/tag/v0.1.0) &nbsp;
+    :octicons-code-24: [source](https://github.com/Famulor-SI/famulor-wasm-fdw) &nbsp;
     :material-file-document: [docs](../famulor.md)
 
 - :simple-webassembly: &nbsp; **[Gravatar](../gravatar.md)**

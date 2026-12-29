@@ -1,7 +1,7 @@
 ---
 source:
 documentation:
-author: Famulor(https://github.com/Famulor-SI)
+author: Famulor
 tags:
   - wasm
   - community
@@ -11,13 +11,15 @@ tags:
 
 [Famulor](https://www.famulor.io) is an AI voice and omnichannel agent platform (AgentOS) for automating inbound and outbound phone calls, campaigns, leads, bookings, and workflows.
 
-The Famulor Wrapper is a WebAssembly (Wasm) foreign data wrapper that allows you to query your Famulor workspace data directly from PostgreSQL via the [Famulor API v1](https://docs.famulor.io).
+The Famulor Wrapper is a WebAssembly (Wasm) foreign data wrapper that allows you to query your Famulor workspace data directly from PostgreSQL via the [Famulor API v1](https://docs.famulor.io). It is read-only.
+
+This wrapper is [contributed and supported by Famulor](https://github.com/Famulor-SI/famulor-wasm-fdw).
 
 ## Available Versions
 
 | Version | Wasm Package URL                                                                                  | Checksum | Required Wrappers Version |
 | ------- | ------------------------------------------------------------------------------------------------- | -------- | ------------------------- |
-| 0.1.0   | `https://github.com/supabase/wrappers/releases/download/wasm_famulor_fdw_v0.1.0/famulor_fdw.wasm` | `tbd`    | >=0.5.0                   |
+| 0.1.0   | `https://github.com/Famulor-SI/famulor-wasm-fdw/releases/download/v0.1.0/famulor_fdw.wasm` | `35ed3d22a29d1fdc9e7f5846b18af4dd41e73b7f75bb758461f9f1614187a994` | >=0.5.0                   |
 
 ## Preparation
 
@@ -66,10 +68,10 @@ Provide Postgres with the credentials to access Famulor and any additional optio
     create server famulor_server
       foreign data wrapper wasm_wrapper
       options (
-        fdw_package_url 'https://github.com/supabase/wrappers/releases/download/wasm_famulor_fdw_v0.1.0/famulor_fdw.wasm',
-        fdw_package_name 'supabase:famulor-fdw',
+        fdw_package_url 'https://github.com/Famulor-SI/famulor-wasm-fdw/releases/download/v0.1.0/famulor_fdw.wasm',
+        fdw_package_name 'famulor:famulor-fdw',
         fdw_package_version '0.1.0',
-        fdw_package_checksum '<checksum>',
+        fdw_package_checksum '35ed3d22a29d1fdc9e7f5846b18af4dd41e73b7f75bb758461f9f1614187a994',
         api_url 'https://app.famulor.io/api/v1', -- optional
         api_key_name 'famulor_api_key'           -- Vault secret name (or use api_key_id)
       );
@@ -81,10 +83,10 @@ Provide Postgres with the credentials to access Famulor and any additional optio
     create server famulor_server
       foreign data wrapper wasm_wrapper
       options (
-        fdw_package_url 'https://github.com/supabase/wrappers/releases/download/wasm_famulor_fdw_v0.1.0/famulor_fdw.wasm',
-        fdw_package_name 'supabase:famulor-fdw',
+        fdw_package_url 'https://github.com/Famulor-SI/famulor-wasm-fdw/releases/download/v0.1.0/famulor_fdw.wasm',
+        fdw_package_name 'famulor:famulor-fdw',
         fdw_package_version '0.1.0',
-        fdw_package_checksum '<checksum>',
+        fdw_package_checksum '35ed3d22a29d1fdc9e7f5846b18af4dd41e73b7f75bb758461f9f1614187a994',
         api_url 'https://app.famulor.io/api/v1', -- optional
         api_key '<Famulor API key>'
       );
