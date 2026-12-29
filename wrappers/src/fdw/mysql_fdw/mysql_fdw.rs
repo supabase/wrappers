@@ -292,13 +292,19 @@ impl MysqlFdw {
             let order_by = sorts
                 .iter()
                 .map(|sort| {
-                    let mut clause = quote_ident(&sort.field);
-                    if sort.reversed {
-                        clause.push_str(" desc");
+                    let field = quote_ident(&sort.field);
+                    let dir = if sort.reversed { " desc" } else { " asc" };
+                    // MySQL sorts NULLs first for ASC and last for DESC, the
+                    // opposite of PostgreSQL's defaults, and has no NULLS
+                    // FIRST/LAST. When the requested order is MySQL's own,
+                    // sort on the column alone so MySQL can use an index;
+                    // otherwise sort on `col IS NULL` first
+                    if sort.nulls_first != sort.reversed {
+                        format!("{field}{dir}")
                     } else {
-                        clause.push_str(" asc");
+                        let nulls = if sort.nulls_first { " desc" } else { " asc" };
+                        format!("{field} is null{nulls}, {field}{dir}")
                     }
-                    clause
                 })
                 .collect::<Vec<String>>()
                 .join(", ");

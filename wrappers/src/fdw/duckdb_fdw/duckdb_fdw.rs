@@ -146,15 +146,9 @@ impl DuckdbFdw {
         if !sorts.is_empty() {
             let order_by = sorts
                 .iter()
-                .map(|sort| {
-                    let mut clause = sort.field.to_string();
-                    if sort.reversed {
-                        clause.push_str(" desc");
-                    } else {
-                        clause.push_str(" asc");
-                    }
-                    clause
-                })
+                // DuckDB sorts NULLs last in both directions, while PostgreSQL
+                // sorts them first for DESC, so state the order explicitly
+                .map(|sort| sort.deparse())
                 .collect::<Vec<String>>()
                 .join(", ");
             sql.push_str(&format!(" order by {order_by}"));
